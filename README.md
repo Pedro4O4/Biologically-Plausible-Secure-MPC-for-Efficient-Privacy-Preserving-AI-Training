@@ -72,26 +72,32 @@ from all learning the same digit. After each image, every neuron's incoming weig
 
 ## Results (plaintext, MNIST)
 
-Measured on the full official 10,000-image test set. Training uses 5,000 images (validation: 1,000),
-fixed seeded split, **`seed: 0`**, CPU (4 threads), default values from the config file.
+Measured on the full official 10,000-image test set. Training uses 5,000 images (validation: 1,000), fixed seeded split,
+CPU, default values from the config file. **Five seeds (0-4)**: mean ± sample standard deviation, with the range in brackets.
+Full tables, the fixed-point study and the sensitivity study: [docs/reports/plaintext.md](docs/reports/plaintext.md)
+(regenerate with `experiments/plaintext/run_all.py`).
 
-| Model | Learning | Test accuracy | Training time |
+| Model | Learning | Test accuracy | Macro-F1 |
 |---|---|---:|---:|
-| ANN 784-100-10 (ReLU) | backprop, supervised | **92.96 %** | 1.6 s (20 epochs) |
-| SNN: STDP hidden layer + linear readout | local STDP (unsupervised) + supervised readout | **80.90 %** (macro-F1 80.6 %) | 13.1 s STDP (1 epoch) + 6.5 s readout |
-| Control: *untrained* random hidden layer + same readout | readout only | 55.68 % | n/a |
+| ANN 784-100-10 (ReLU) | backprop (Adam), supervised | **93.11 ± 0.38 %** (92.51 - 93.41) | 93.03 ± 0.40 % |
+| SNN: STDP hidden layer + linear readout | local STDP (unsupervised, 1 epoch) + supervised readout | **81.36 ± 1.24 %** (80.22 - 83.40) | 80.98 ± 1.26 % |
+| Control: *untrained* random hidden layer + same readout | readout only | 54.81 ± 1.00 % (53.26 - 55.68) | 53.74 ± 1.22 % |
 
 How to read this:
 
-- **The control matters.** It isolates what STDP contributes: +25 points over a random hidden layer with
-  an identical readout. Without it, the SNN number would not show that anything was learned.
-- **The ANN wins on accuracy here**, and this is expected: it is trained end-to-end with labels. The thesis
-  is not about beating the ANN in plaintext; it is about what each approach costs when run securely.
+- **The control matters.** It isolates what STDP contributes: +26.6 ± 1.1 points over a random hidden layer with
+  an identical readout (at least +25.2 on every seed). Without it, the SNN number would not show that anything was learned.
+- **The ANN wins on accuracy here**, and this is expected: it is trained end-to-end with labels (11.8 points above the SNN on
+  average). The thesis is not about beating the ANN in plaintext; it is about what each approach costs when run securely.
+- **The seed matters.** The SNN varies by about 1.2 points between seeds, so a single-seed SNN number carries that uncertainty.
+  (The control scored exactly 55.68 % on seeds 0 and 1: a coincidence of two integers, not a bug; the report tests and rules out
+  the structural explanations.)
+- **16-bit fixed point costs no accuracy**: the forward pass of both models with 16 fractional bits, rounded to nearest, gives
+  the same test accuracy as floating point on all five seeds. The STDP defaults were checked one setting at a time (seed 0, 11
+  extra runs); no change is justified by that study.
 - Most SNN errors are between visually similar digits (4 vs 9, 3/5/8). The unsupervised layer groups
   look-alikes together and the readout cannot always separate them.
-- **These numbers are preliminary.** The STDP hyperparameters (`learning.*`) have not been tuned; the SNN was
-  trained for a single epoch. The ANN over-fits the small training set (99.5 % train vs 91.8 % validation).
-- Not yet measured: variance over multiple seeds. Treat single-run differences of ~1 point as noise.
+- The ANN over-fits the small training set (99.5 % train vs 91.8 % validation in the seed-0 run).
 
 ### SNN activity and plaintext operation counts (per image)
 
@@ -137,8 +143,10 @@ What this shows, and what it does not:
   matrix product because every fixed-point product must be truncated. A fractional public theta (1.5) also makes the
   reset cost communication (3 rounds, about 82 KB per timestep in a quick check). That is specific to how the Phase 6
   program multiplies (`sfix` times a constant); multiplying the raw integer instead, as Phase 7 does for `theta_plus`, is local.
-- MP-SPDZ itself suggests `program.use_trunc_pr = True` to make truncation cheaper. That is the first optimisation candidate
-  for Stage 5 and is **not** applied.
+- MP-SPDZ itself suggests `program.use_trunc_pr = True` to make truncation cheaper. It is **not** applied, and it is not a
+  free fix: it is also a probabilistic truncation, so it does not settle the leakage question below (see
+  [docs/threat-model.md](docs/threat-model.md), L7). On the secure readout it cut the bytes about 23 times, which is why the
+  decision matters.
 - The validation run opens every spike and membrane value to compare with plaintext. A real deployment would never open
   them; the cost numbers come from separate runs that do not.
 - This is the forward pass only. Winner-take-all (an argmax) and the STDP update with a secret winner are still to be built, and
@@ -168,7 +176,7 @@ winner**, the weight update of the winner's column, theta update, reset, and the
 
 - **The cost is identical for every input** (5,655 rounds and 312,480,032 bytes on all three images, which have different
   numbers of winning steps; the unit tests also get identical costs for all-zero, all-one and random spikes). The sparsity that
-  makes plaintext STDP cheap (about 4 neurons updated per image) gives no saving here, because the winner must stay secret
+  makes plaintext STDP cheap (only the winners learn: about 8 of the 25 timesteps have a winner per training image) gives no saving here, because the winner must stay secret
   and so every weight is touched. This is the thesis question, answered for one layer and one protocol.
 - **Two savings, measured.** (1) Spikes are 0/1 integers, so the synaptic current as an integer times raw fixed-point weights
   needs no truncation: 2.4 KB per timestep instead of 120 KB with fixed-point matrices (Phase 6 used the expensive form).
@@ -178,10 +186,80 @@ winner**, the weight update of the winner's column, theta update, reset, and the
   information" (eprint 2024/1127) and offers `sfix.round_nearest = True`. Every number above uses the default. The exact
   version costs 1.9x the data and 2.6x the rounds for the whole image (596 MB, 14,562 rounds). Whether that leakage matters for the
   threat model is not decided here; it belongs to the security analysis and needs the supervisor.
-- **Not done yet.** Only single images from a given state were checked. At 312 MB per image a full epoch of 5,000
-  images would send about 1.6 TB between the parties, so the cost has to come down (Stage 5) before secure training of
-  the whole network is realistic. The supervised readout is not secure yet. The validation run opens the final weights and the
-  winners; the cost numbers come from separate runs that do not.
+- **Rounds need care.** MP-SPDZ prepares its randomness in batches of 10,000 and counts that preparation in the printed
+  rounds, so the rounds above are inflated (the secure ANN step: 948 rounds by default, 28 with `-b 1000000`). **Bytes** are the
+  robust figure. The Phase 6-7 rounds have not been re-measured with the large batch yet.
+- **From one image to a chain.** See the next section: the same program now trains up to 100 images in one run. The validation
+  run opens the final weights and the winners; the cost numbers come from separate runs that open only one aggregate (the number
+  of steps where somebody won).
+
+## Secure STDP chain (Stage 4, first part)
+
+[mpc/secure_stdp_multi.mpc](mpc/secure_stdp_multi.mpc), [src/mpc_train.py](src/mpc_train.py): N images in **one** MP-SPDZ run, with
+the weights `W` and thresholds `theta` staying secret-shared from one image to the next (membranes and traces restart at zero for
+every image, `W` is rescaled after every image, exactly as `STDPTrainer` does). Real MNIST images, an untrained 784-100 layer as the
+start state, checked against the plaintext chain (details: [docs/reports/secure_chain.md](docs/reports/secure_chain.md)).
+
+| Images N | Winning steps | Winner mismatches vs plaintext | Max weight error | Rounds | Data sent (all 3 parties) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 19 of 25 | 0 | 1.3e-4 | 5,655 | 312.5 MB |
+| 5 | 95 of 125 | 0 | 1.7e-4 | 28,269 | 1.56 GB |
+| 20 | 369 of 500 | 0 | 5.5e-4 | 113,070 | 6.25 GB |
+| 100 | 1,754 of 2,500 | 0 | 8.8e-4 | 565,342 | 31.2 GB |
+
+- **Cost is linear in N** (about 312 MB per image) and **does not depend on the spikes** (sparse and dense inputs: identical
+  bytes). An epoch of 5,000 images would be about 1.56 TB (an **estimate**, measured only up to N = 100); with round-to-nearest
+  truncation about 1.9 times the data.
+- About 80 % of the largest weight error is not computation noise: a learning rate of 0.02 stored in 16 fractional bits is
+  0.0200043, which makes every update about 0.02 % too big. A plaintext run with only the stored constants shows the same error.
+- Winner decisions can flip if the weight error exceeds the gap between the best and the second neuron. At N = 100 the smallest
+  gap is 4.3e-4 (an estimate says about 3 of 2,500 steps could flip; 0 did). On a full epoch a flip is likely, so equality of `W`
+  cannot be the success criterion there; downstream accuracy has to be.
+
+## Secure ANN baseline (Stage 2)
+
+[mpc/secure_ann.mpc](mpc/secure_ann.mpc), [src/mpc_ann.py](src/mpc_ann.py): the 784-100-10 ReLU network, inference and SGD training
+on secret shares, same setting as the SNN (details and caveats: [docs/reports/secure_ann.md](docs/reports/secure_ann.md)).
+The loss is squared error on the linear outputs, because the real softmax costs +27.7 MB and 6,728 rounds per step.
+
+| Check or cost (batch 64) | Result |
+|---|---|
+| Secure vs plaintext after 2 SGD steps | logits within 8 fixed-point steps; all 128 predicted classes equal |
+| One training step | 125.7 MB (74 % is the truncation of the weight update) |
+| One epoch on shares (78 steps, 4,992 images) | 9.79 GB, test accuracy 88.91 % (emulation 88.87 %) |
+| 20 epochs (plaintext emulation of the secure program, 3 seeds) | 94.88 ± 0.22 % (the repository's Adam recipe: 92.98 %) |
+| Inference | about 368 KB per image |
+
+## Secure readout (Stage 4, second part)
+
+[mpc/secure_readout.mpc](mpc/secure_readout.mpc), [src/mpc_readout.py](src/mpc_readout.py): the 100-to-10 supervised readout trained by
+SGD on shares from hidden spike counts. Five error functions were compared (exact softmax, a polynomial softmax, a clipped line,
+squared error, a perceptron rule): the first four reach the same test accuracy within 0.14 points (82.9 - 83.0 % on one STDP
+layer, 16-bit fixed point emulated). **Squared error is the cheapest, so it is the provisional choice.** Details and caveats:
+[docs/reports/secure_readout.md](docs/reports/secure_readout.md).
+
+| Training on shares (batch 50, 100 steps per epoch) | Data per epoch (all 3 parties) |
+|---|---:|
+| squared error (chosen) | 159 MB |
+| clipped line | 374 MB |
+| polynomial softmax | 819 MB |
+| exact softmax | 1.94 GB |
+
+Adam would add at least 75 MB per step (secure square roots and divisions), about 47 times a whole squared-error step.
+
+## What the secure numbers say so far
+
+| Per training image | Data sent (all 3 parties) |
+|---|---:|
+| Secure ANN, batch 64 | 1.96 MB |
+| Secure ANN, batch 1 | 96.1 MB |
+| Secure SNN, STDP hidden layer only (no readout), batch 1 | 312.5 MB |
+
+On the evidence so far, **the sparse network is not cheaper under MPC; it is 3 to 160 times dearer per image, depending on the ANN
+batch size**. The cost of the SNN does not shrink with sparsity because the secure program must touch every neuron and weight to
+keep the winner secret. Read this with care: the SNN figure does not include its readout, the two models were not tuned for
+cost, and the weight update dominates the ANN (an optimisation was not tried there). A negative result is a valid outcome of this
+thesis, and the comparison table will be produced in Stage 6.
 
 ## Quick start
 
@@ -196,7 +274,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 
 python scripts/download_mnist.py        # one-time dataset download into data/
-python -m unittest discover -s tests -v # 46 tests, about half a minute
+python -m unittest discover -s tests -v # 101 tests, about half a minute (the MP-SPDZ ones skip if it is not built)
 python src/app_server.py                # dashboard on http://127.0.0.1:8000
 ```
 
@@ -246,10 +324,17 @@ src/        encoding, lif_model, stdp, readout, ann_model, data, config_loader
             mpc_sim.py, mpc_real.py       secret-sharing simulation + real MP-SPDZ runner (Phase 5)
             mpc_lif.py                    secure LIF layer: runner, check against plaintext, cost (Phase 6)
             mpc_stdp.py                   secure STDP image: runner, check against STDPTrainer, cost (Phase 7)
+            mpc_train.py                  secure STDP on a chain of images, W and theta stay shared (Stage 4)
+            mpc_ann.py                    secure ANN baseline: runner, fixed-point emulation, cost (Stage 2)
+            mpc_readout.py                secure readout: emulation of the secure arithmetic, runner, cost
             app_server.py + web/          local dashboard
-mpc/        ops_demo.mpc, secure_lif.mpc, secure_stdp.mpc, hello_mpc.mpc   MP-SPDZ programs (compiled from here, the submodule stays clean)
-tests/      test_lif, test_stdp, test_readout, test_mpc_sim, test_mpc_lif, test_mpc_stdp   (unit tests, 46 total)
-scripts/    download_mnist.py, snntorch_sanity_check.py
+mpc/        ops_demo.mpc, secure_lif.mpc, secure_stdp.mpc, hello_mpc.mpc, secure_stdp_multi.mpc,
+            secure_ann.mpc, secure_readout.mpc   MP-SPDZ programs (compiled from here, the submodule stays clean)
+experiments/ plaintext/, secure_ann/, secure_chain/, secure_readout/   reproducible studies; outputs go to results/experiments/
+tests/      unit tests (101 total); the MPC ones need MP-SPDZ built and skip otherwise
+docs/       methodology.md, threat-model.md, supervisor-questions.md, reports/ (one per experiment), PLAN.md, STUDY_GUIDE.md
+thesis/     chapter drafts in Markdown (results chapters are placeholders until the final comparison)
+scripts/    download_mnist.py, snntorch_sanity_check.py, spdz_copy.sh (a private MP-SPDZ copy per parallel job; set MPSPDZ_ROOT)
 MP-SPDZ/    MPC framework (git submodule; used from Stage 2 onwards)
 results/    generated models and metrics (git-ignored)
 ```
@@ -260,11 +345,11 @@ The thesis follows six stages. Stage 1 is split into the dashboard's Phases 0-4.
 
 | Stage | Goal | Status |
 |---|---|---|
-| 1 | Plaintext validation: dataset, encoding, LIF, STDP, readout, ANN baseline | **Done** (hyperparameters not yet tuned) |
-| 2 | Secure baseline: small conventional NN under MPC | Not started |
+| 1 | Plaintext validation: dataset, encoding, LIF, STDP, readout, ANN baseline | **Done**: 5 seeds, fixed-point study, STDP sensitivity (defaults kept) |
+| 2 | Secure baseline: small conventional NN under MPC | **Done**: inference and SGD training on shares, validated against plaintext, cost measured |
 | 3 | Microbenchmarks of secure SNN parts: membrane update, threshold, reset, local weight update | Done for one image: every part (current, leak, threshold, winner-take-all, weight update, rescaling) runs on shares and is measured (Phases 6-7) |
-| 4 | End-to-end secure SNN training prototype | Not started |
-| 5 | Profiling, bottleneck analysis, at least one measured optimisation | Not started |
+| 4 | End-to-end secure SNN training prototype | **Partial**: STDP trained on a chain of up to 100 images on shares, and the readout trained on shares separately; not yet one pipeline (hidden layer, then readout, then evaluation) |
+| 5 | Profiling, bottleneck analysis, at least one measured optimisation | **Partial**: two optimisations measured in Phase 7 (integer x raw-fixed current, winner-column clamp); the truncation variants are measured but undecided; no systematic pass yet |
 | 6 | Comparison: plaintext ANN / plaintext SNN / secure ANN / secure SNN (accuracy, time, communication, rounds, leakage) | Not started |
 
 Optional extensions (only if time allows): Fashion-MNIST, N-MNIST, surrogate-gradient SNN reference,
@@ -274,16 +359,22 @@ a second MPC protocol, hardware energy measurement. Energy is only reported if a
 
 These are design constraints for the secure stages, recorded here so the plaintext code stays compatible with them.
 
-- **Fixed-length execution.** The simulation always runs exactly `T` steps, whatever the input. The amount of
-  computation therefore does not reveal anything about the input.
+- **Fixed-length execution.** The simulation always runs exactly `T` steps, whatever the input, and every loop bound in the
+  secure programs is public. In the runs we made (sparse, dense and real images) rounds and bytes were identical, so the cost
+  does not depend on the input. That is a measurement on the inputs tried, not a proof of secrecy. The cost runs also open one
+  aggregate (the number of steps where somebody won), which is a released value; see [docs/threat-model.md](docs/threat-model.md).
 - **Data-dependent sparsity can leak.** When spikes occur, where they occur, and how many occur are all
   potentially sensitive. A secure implementation must either hide them (oblivious handling, which costs
   communication and computation) or document them explicitly as released information.
 - **Candidate setting, not a claim.** The initial MPC candidate is MP-SPDZ with a 3-party, honest-majority,
   semi-honest protocol. The final protocol, party count and adversary model will be fixed after feasibility
   testing and supervisor approval. No stronger security than the chosen protocol provides will be claimed.
-- **Public vs private** values (inputs, membrane potentials, spike events, weight updates, released outputs)
-  will be listed explicitly once the secure prototype exists.
+- **Public vs private** values (inputs, membrane potentials, spike events, weight updates, released outputs) are listed in
+  [docs/threat-model.md](docs/threat-model.md), together with what the candidate protocol does **not** protect (malicious
+  parties, two colluding parties, side channels) and the open questions for the supervisor
+  ([docs/supervisor-questions.md](docs/supervisor-questions.md)).
+- **Truncation leaks something.** MP-SPDZ's default probabilistic truncation "leaks some information" (eprint 2024/1127). Every
+  cost above uses it; the round-to-nearest alternative costs about 1.9 to 2.7 times the data. The choice is open.
 
 ## Tech stack
 
