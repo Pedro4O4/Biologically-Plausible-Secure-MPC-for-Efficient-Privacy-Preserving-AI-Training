@@ -1,0 +1,285 @@
+# Worker K (end-to-end prototype): secure STDP training of the hidden layer over a BLOCK of images, with the model (W, theta)
+# kept SECRET-SHARED on disk between blocks (MP-SPDZ persistence). The chain is the best exact variant of Stage 5,
+# `tl+ck+wp+nt` of mpc/secure_stdp_opt.mpc (same arithmetic, same cost; see docs/reports/optimisation.md), with default truncation
+# unless the flag `rn` is given. Nothing of the learning rule is changed.
+#
+#   compile: ./compile.py -M -R 64 secure_e2e.mpc <mode> <NI> <T> <N> <H> <beta> <thr> <decay> <lr> <x_target> <w_max> <theta_plus>
+#                         <w_norm> [aud] [rn]
+#
+# Roles (3 parties, replicated ring, 64-bit): party 0 = data owner (the spike trains of the NI images of this block),
+# party 1 = model owner (the initial W, theta, once, in mode `init`), party 2 = no input.
+#
+# The model lives in Persistence/Transactions-P<i>.data of EACH party (its own shares only): W (N x H raw fixed point,
+# value * 2^16) at share position 0, theta (H, raw) at position N*H. Persistence reads/writes are local (no message).
+#
+# modes
+#   init    party 1 shares W and theta, every party writes its shares to its persistence file. Opens nothing.
+#   chain   reads the shares, party 0 shares the spikes of the NI images, trains the chain, writes the shares back.
+#           W and theta are NOT opened. With flag `aud` the winner of every step (a number 0..H) is opened ONCE, at the end
+#           of the block, in one batch: an AUDIT reveal so the harness can count winner mismatches against the plaintext chain.
+#           A deployment would not open it (it is a function of the private data).
+#   cbase   the same inputs and persistence reads/writes and the same audit reveal (of zeros) but NO chain:
+#           cost(chain of the block) = cost(chain) - cost(cbase).
+#   reveal  reads the shares and OPENS W and theta (VALIDATION REVEAL: who may receive the trained model is a decision
+#           that is not part of this program).
+#
+# Only compile-time constants decide control flow; there is no `if` or loop on a secret value.
+mode = program.args[1]
+NI, T, N, H = [int(x) for x in program.args[2:6]]
+BETA, THR, DECAY, LR, XT, WMAX, TPLUS, WNORM = [float(x) for x in program.args[6:14]]
+FLAGS = set(program.args[14:])
+AUD = 'aud' in FLAGS
+RN = 'rn' in FLAGS
+
+sfix.set_precision(16, 31)
+if RN:
+    sfix.round_nearest = True
+SCALE = 2 ** 16
+SCALE24 = 2 ** 24
+TPLUS_RAW = int(round(TPLUS * SCALE))
+WMAX_RAW = int(round(WMAX * SCALE))
+WNORM_RAW = int(round(WNORM * SCALE))
+XT24 = int(round(LR * XT * SCALE24))
+PW24 = [int(round(LR * DECAY ** j * SCALE24)) for j in range(T)]      # lr * decay^j, 24 fractional bits (public)
+TRUNC_K = 47                         # a raw product of two sfix(16, 31) numbers fits in 47 bits
+CK_BITS = 24                         # signed bit length of the comparisons of the clamp (range: 0 <= weights, column sum w_norm)
+POS_W, POS_TH = 0, N * H             # share positions in the persistence file
+
+
+def raw_to_fix(v):
+    return sfix._new(v)
+
+
+def trunc(v, m):
+    """Bring a vector of raw products back by m bits (default: probabilistic; 'rn': round to nearest)."""
+    return v.round(TRUNC_K, m, nearest=RN, signed=True)
+
+
+# ---------------------------------------------------------------- state
+W = sint.Matrix(N, H)               # raw fixed point; carried from image to image, and from block to block via the files
+TH = sint.Array(H)                  # raw fixed point
+OHM = sint.Matrix(T, H)             # the one-hot winner of every step of the current image
+DM = sint.Matrix(T, N)              # the pending change of the winner's column of every step
+AM = sint.Matrix(T, N)              # A_t = lr * (trace_t - x_target), raw with 24 fractional bits
+CODES = sint.Array(NI * T)          # audit only: the winner of every step of the block (0 = nobody, j + 1)
+
+
+def load_state():
+    W.read_from_file(POS_W)
+    TH.read_from_file(POS_TH)
+
+
+def save_state():
+    W.write_to_file(POS_W)
+    TH.write_to_file(POS_TH)
+
+
+# ---------------------------------------------------------------- building blocks (those of secure_stdp_opt.mpc, flags tl ck wp nt)
+def max_tree(v):
+    cur, n = v, len(v)
+    while n > 1:
+        h = n // 2
+        a, b = cur.get_vector(0, h), cur.get_vector(h, h)
+        keep_a = a > b
+        new = b + keep_a * (a - b)
+        nxt = sfix.Array(h + n % 2)
+        nxt.assign_vector(new, 0)
+        if n % 2:
+            nxt[h] = cur[n - 1]
+        cur, n = nxt, h + n % 2
+    return cur[0]
+
+
+def first_one(bits):
+    n = len(bits)
+    not_p = sint.Array(n)
+    not_p.assign_vector(1 - bits.get_vector())
+    d = 1
+    while d < n:
+        nxt = sint.Array(n)
+        nxt.assign_vector(not_p.get_vector(0, n))
+        nxt.assign_vector(not_p.get_vector(d, n - d) * not_p.get_vector(0, n - d), d)
+        not_p = nxt
+        d *= 2
+    out = sint.Array(n)
+    out.assign_vector(bits.get_vector())
+    out.assign_vector(bits.get_vector(1, n - 1) * not_p.get_vector(0, n - 1), 1)
+    return out
+
+
+def winner_one_hot(margin):
+    m = max_tree(margin)
+    any_fired = m >= 0
+    mv = sfix._new(m.v.expand_to_vector(len(margin)))
+    ge = margin.get_vector() >= mv
+    firsts = sint.Array(len(margin))
+    firsts.assign_vector(ge)
+    firsts = first_one(firsts)
+    oh = sint.Array(len(margin))
+    oh.assign_vector(firsts.get_vector() * any_fired)
+    return oh, any_fired
+
+
+def clamp_raw(x):
+    """Keep a weight in [0, w_max]: two comparisons on 24-bit numbers ('ck': the values lie in [-1, 82], see secure_stdp_opt.mpc)."""
+    below = x.__lt__(0, bit_length=CK_BITS - 1)
+    x = x - below * x
+    above = x.__gt__(WMAX_RAW, bit_length=CK_BITS - 1)
+    return x + above * (WMAX_RAW - x)
+
+
+def column_of(oh):
+    """The winner's column of the weights as RAW integers: W . one_hot plus the pending changes of this image ('wp')."""
+    ohc = sint.Matrix(H, 1)
+    ohc.assign_vector(oh.get_vector())
+    col = (W * ohc).get_vector()
+    g = sint.Matrix(1, T)
+    g.assign_vector((OHM * ohc).get_vector())                      # g[t'] = one_hot(t') . one_hot(now), 0 for steps not yet done
+    return col + (g * DM).get_vector()
+
+
+def current_of(row, S):
+    cur = (S.get_part(row, 1) * W).get_vector()                    # spikes are integers: exact, no truncation
+    s_col = sint.Matrix(N, 1)
+    s_col.assign_vector(S[row].get_vector())
+    c = sint.Matrix(1, T)
+    c.assign_vector((DM * s_col).get_vector())                     # c[t'] = s_now . d_t'
+    return raw_to_fix(cur + (c * OHM).get_vector())
+
+
+def build_A(img, S):
+    """A_t for every t of image img, local (public integer times secret bit, summed)."""
+    rows = [S[img * T + k].get_vector() for k in range(T)]
+    for t in range(T):
+        acc = rows[0] * PW24[t]
+        for k in range(1, t + 1):
+            acc = acc + rows[k] * PW24[t - k]
+        AM[t].assign_vector(acc - XT24)
+
+
+def one_step(img, t, u, S):
+    row = img * T + t
+    cur = current_of(row, S)
+    u_new = BETA * u.get_vector() + cur
+    margin = u_new - (THR + raw_to_fix(TH.get_vector()))
+    marg = sfix.Array(H)
+    marg.assign_vector(margin)
+    oh, any_fired = winner_one_hot(marg)
+    col = column_of(oh)                                            # raw sint vector
+    delta = trunc(AM[t].get_vector() * (WMAX_RAW - col), 24)
+    new_col = clamp_raw(col + delta)
+    DM[t].assign_vector(new_col - col)
+    OHM[t].assign_vector(oh.get_vector())
+    TH.assign_vector(TH.get_vector() + oh.get_vector() * TPLUS_RAW)
+    u.assign_vector(u_new - u_new * any_fired)
+    return oh
+
+
+def normalize_touched():
+    """Rescale the columns that won in this image ('nt'): gather them (N x T), one secure division for T sums, rescale, scatter back."""
+    OHT = OHM.transpose()                                          # H x T
+    Wc = W * OHT                                                   # N x T: the winner column of every step (raw integers)
+    acc = sint.Array(T)
+    acc.assign_all(0)
+
+    @for_range(N)
+    def _(i):
+        acc.assign_vector(acc.get_vector() + Wc[i].get_vector())
+    anyv = sint.Array(T)
+    anyv.assign_all(0)
+
+    @for_range(H)
+    def _(j):
+        anyv.assign_vector(anyv.get_vector() + OHT[j].get_vector())
+    den = acc.get_vector() + (1 - anyv.get_vector()) * WNORM_RAW   # a step without winner has an all-zero column: avoid 0/0
+    factor = WNORM / raw_to_fix(den)
+    # a neuron that won several times must be rescaled once: first[u] = 1 if no earlier step had the same winner
+    G = OHM * OHT                                                  # T x T: G[u][v] = 1 if steps u and v have the same winner
+    cnt = sint.Array(T)
+    cnt[0] = sint(0)
+    for u in range(1, T):
+        tmp = sint.Array(u)
+        tmp.assign_vector(G[u].get_vector(0, u))
+        cnt[u] = tmp[0] if u == 1 else tmp.sum()
+    again = cnt.get_vector().__gt__(0, bit_length=7)               # 0 <= cnt < T: tiny comparisons
+    fm1 = (factor.v - SCALE) * (1 - again)                         # (factor - 1) for the first occurrence, 0 for repeats
+    FM = sint.Matrix(N, T)
+
+    @for_range(N)
+    def _(i):
+        FM[i].assign_vector(fm1)
+    Dn = sint.Matrix(N, T)
+    Dn.assign_vector(trunc(Wc.get_vector() * FM.get_vector(), 16))   # the change col * (factor - 1), one truncation per entry
+    W.assign(W + Dn * OHM)
+
+
+def flush_pending():
+    W.assign(W + DM.transpose() * OHM)
+
+
+def winner_code(oh):
+    code = oh[0] * 1
+    for j in range(1, H):
+        code += oh[j] * (j + 1)
+    return code
+
+
+# ---------------------------------------------------------------- the block
+def chain(S):
+    u = sfix.Array(H)
+
+    @for_range(NI)
+    def _(img):
+        u.assign_all(0)
+        DM.assign_all(0)
+        OHM.assign_all(0)
+        build_A(img, S)
+
+        @for_range(T)
+        def _(t):
+            oh = one_step(img, t, u, S)
+            if AUD:
+                CODES[img * T + t] = winner_code(oh)
+        flush_pending()
+        normalize_touched()
+
+
+def print_table(vec_sint, rows, cols, tag):
+    """Open a whole vector in ONE batch (a single opening), then print it row by row. The printing does not communicate."""
+    opened = cint.Array(rows * cols)
+    opened.assign_vector(vec_sint.reveal())
+
+    @for_range(rows)
+    def _(i):
+        print_str(tag + ' %s:', i)
+        for j in range(cols):
+            print_str(' %s', opened[i * cols + j])
+        print_ln('')
+
+
+def audit_reveal():
+    print_table(CODES.get_vector(), NI, T, 'WIN')
+
+
+if mode == 'init':
+    W.input_from(1)
+    TH.input_from(1)
+    save_state()
+elif mode in ('chain', 'cbase'):
+    S = sint.Matrix(NI * T, N)
+    S.input_from(0)
+    load_state()
+    if AUD:
+        CODES.assign_all(0)
+    if mode == 'chain':
+        chain(S)
+    save_state()
+    if AUD:
+        audit_reveal()
+    print_ln('BLOCKDONE')
+elif mode == 'reveal':
+    load_state()
+    print_table(W.get_vector(), N, H, 'W')
+    print_table(TH.get_vector(), 1, H, 'THETA')
+else:
+    raise CompilerError('unknown mode ' + mode)

@@ -1,0 +1,295 @@
+# Secure readout: a supervised linear classifier (hidden spike counts -> classes) trained by mini-batch SGD
+# on secret shares. It mirrors src/mpc_readout.py (the plaintext emulation of the same integer arithmetic).
+#
+#   compile: ./compile.py -M -R 64 secure_readout.mpc <mode> <algo> <H> <C> <B> <S> <lr> [rn] [tp] [fold]
+#     H hidden neurons (features), C classes, B batch size, S steps (batches) held in the input, lr learning rate
+#     rn   = round-to-nearest truncation (MP-SPDZ warns that its default probabilistic truncation leaks some information)
+#     tp   = program.use_trunc_pr (MP-SPDZ's cheaper protocol-level probabilistic truncation; a trade-off, see docs/threat-model.md L7)
+#     fold = truncate the error matrix (C x B values) instead of the weight change (C x (H+1) values): fewer truncations
+#   party 0 (data owner)  : the features X (S x B x H integer spike counts, 0..T) and the labels as one-hot bits
+#                           Y (S x C x B). The extra column H of every row is filled with the public constant 1 (bias).
+#   party 1 (model owner) : the weights Wt (C x (H+1), the last column is the bias) as RAW fixed-point integers
+#                           (value * 2^16), and two helper matrices for the one-operation benchmarks:
+#                           ZS (C x B raw scores) and E0 (C x B raw errors).
+#
+# Class-major layout everywhere (rows = classes, columns = batch), so "one comparison vector per class" is contiguous.
+#
+# Learning rule (all integers, no softmax unless the algorithm says so):
+#       Z  = Wt * Xb^T                                  scores, exact: integer counts x raw weights, no truncation
+#       E  = error(Z, Y)                                the part that depends on the "algo" (see below), raw fixed point
+#       D  = trunc( (E * Xb) * K , 24 )                 K = round(lr / B * 2^24): public constant, one truncation per weight
+#       Wt = Wt - D
+#
+# algo = softmax      exact softmax: subtract the maximum, exp (MP-SPDZ exp2_fx), one secure division per sample;  E = p - y
+#        polysoftmax  the same, but exp(d) ~ (1 + d/2^R)^(2^R) (R squarings, base clamped at 0), division as above
+#        hardsig      one-vs-all with the clipped line  p = clip(0.5 + z, 0, 1);  E = p - y   (2 comparisons per score)
+#        mse          one-vs-all squared error (delta rule):  E = z - y                        (no comparison at all)
+#        perceptron   E = onehot(argmax z) - y                                                 (C-1 comparisons per sample)
+#
+# modes: full    S steps, then OPENS the final weights (VALIDATION ONLY)
+#        run     the same S steps, opens only the sum of all weights (the real cost)
+#        base    share the inputs, open one value (reference: cost of an operation = mode - base)
+#        fwd err grad step predict   ONE batch of that operation (err/grad use the helper matrices ZS, E0)
+#        p_max p_exp p_polyexp p_div   the building blocks of the softmax error alone (on ZS): the maximum over the classes,
+#                   exp(d) with MP-SPDZ exp2_fx, the polynomial exp, one secure division per sample
+#        adamcore   NOT part of the training: the secure sqrt and division that Adam would add for every one of the C*(H+1)
+#                   parameters, m / (sqrt(v) + eps) (a lower bound of Adam's cost: the moment updates are not counted)
+#        errcheck   the error function on ZS and the first labels; OPENS the raw error matrix (VALIDATION ONLY)
+#        predcheck  scores + argmax of the first batch; OPENS the predicted class of every sample (VALIDATION ONLY)
+import math
+from Compiler import mpc_math
+
+mode, algo = program.args[1], program.args[2]
+H, C, B, S = [int(x) for x in program.args[3:7]]
+LR = float(program.args[7])
+FLAGS = set(program.args[8:])
+NEAREST = 'rn' in FLAGS
+FOLD = 'fold' in FLAGS
+
+sfix.set_precision(16, 31)             # 16 fractional bits; magnitudes must stay below 2^15
+if NEAREST:
+    sfix.round_nearest = True
+if 'tp' in FLAGS:
+    program.use_trunc_pr = True
+F = 16
+SCALE = 1 << F
+SHIFT = 24                              # the learning rate is a public integer K / 2^24 (finer than 2^-16)
+NA = H + 1                              # features + constant 1 for the bias
+KLR = int(round(LR / B * (1 << SHIFT)))
+POLY_R = 4                              # polysoftmax: (1 + d/16)^16
+TRUNC_K = 62                            # bit length used by the truncation (the same as an sfix product)
+
+# ---------------------------------------------------------------- inputs
+X = sint.Tensor([S, B, NA])
+X.input_from(0)
+Y = sint.Tensor([S, C, B])
+Y.input_from(0)
+Wt = sint.Matrix(C, NA)
+Wt.input_from(1)
+ZS = sint.Matrix(C, B)
+ZS.input_from(1)
+E0 = sint.Matrix(C, B)
+E0.input_from(1)
+for s in range(S):                      # the bias feature is the public constant 1 (not something a party chooses)
+    X[s].set_column(H, sint(1, size=B))
+
+
+def fix(v):
+    return sfix._new(v)
+
+
+def trunc(v, m):
+    """Truncate a raw sint vector by m bits (MP-SPDZ default: probabilistic; 'rn': round to nearest)."""
+    return v.round(TRUNC_K, m, nearest=NEAREST)
+
+
+# ---------------------------------------------------------------- building blocks
+def class_max(a):
+    """a: sfix Array of C*B values (class-major). Maximum over the classes for every sample: halving, log2(C) levels."""
+    cur, n = a, C
+    while n > 1:
+        h = n // 2
+        x, y = cur.get_vector(0, h * B), cur.get_vector(h * B, h * B)
+        keep_x = x > y
+        nxt = sfix.Array((h + n % 2) * B)
+        nxt.assign_vector(y + keep_x * (x - y), 0)
+        if n % 2:
+            nxt.assign_vector(cur.get_vector((n - 1) * B, B), h * B)
+        cur, n = nxt, h + n % 2
+    return cur.get_vector(0, B)
+
+
+def tile(v):
+    """Repeat a length-B sfix vector for every class (class-major length C*B)."""
+    out = sfix.Array(C * B)
+    for j in range(C):
+        out.assign_vector(v, j * B)
+    return out.get_vector()
+
+
+def exp_exact(d):
+    """exp(d) for d <= 0 (sfix vector): MP-SPDZ 2^(d * log2 e); zero_output gives 0 when it underflows."""
+    return mpc_math.exp2_fx(d * math.log2(math.e), True)      # True = zero_output
+
+
+def exp_poly(d):
+    """(1 + d/2^R)^(2^R): R squarings. The base is clamped at 0 (one comparison per score)."""
+    base = 1 + d * (1.0 / (1 << POLY_R))
+    base = base * (base > 0)
+    for _ in range(POLY_R):
+        base = base * base
+    return base
+
+
+def softmax_error(z, y, poly):
+    """z: sfix Array C*B (class-major), y: sint bits C*B. E = softmax(z) - y."""
+    m = class_max(z)
+    d = z.get_vector() - tile(m)
+    e = exp_poly(d) if poly else exp_exact(d)
+    ea = sfix.Array(C * B)
+    ea.assign_vector(e)
+    s = ea.get_vector(0, B)
+    for j in range(1, C):
+        s = s + ea.get_vector(j * B, B)
+    inv = 1 / s                                         # secure division, one per sample
+    p = e * tile(inv)
+    return p - fix(y * SCALE)
+
+
+def hardsig_error(z, y):
+    zv = z.get_vector()
+    lo = zv < -0.5
+    hi = zv > 0.5
+    p = (1 - lo - hi) * (zv + 0.5) + sfix(hi)
+    return p - fix(y * SCALE)
+
+
+def argmax_one_hot(z):
+    """z: sfix Array C*B. Returns a sint Array C*B of 0/1, a single 1 per sample (the first maximum on ties)."""
+    keeps, cur, n = [], z, C
+    while n > 1:
+        h = n // 2
+        x, y = cur.get_vector(0, h * B), cur.get_vector(h * B, h * B)
+        keep_x = 1 - (y > x)                           # ties keep the lower index
+        keeps.append((n, h, keep_x))
+        nxt = sfix.Array((h + n % 2) * B)
+        nxt.assign_vector(y + keep_x * (x - y), 0)
+        if n % 2:
+            nxt.assign_vector(cur.get_vector((n - 1) * B, B), h * B)
+        cur, n = nxt, h + n % 2
+    weights = [sint(1, size=B)]                        # one-hot weight of the single entry left at the last level
+    for (n, h, keep_x) in reversed(keeps):             # walk back down: an entry's weight goes to the entry that won
+        new = [None] * n
+        for i in range(h):
+            new[i] = weights[i] * keep_x.get_vector(i * B, B)
+            new[i + h] = weights[i] - new[i]
+        if n % 2:
+            new[n - 1] = weights[h]
+        weights = new
+    out = sint.Array(C * B)
+    for j in range(C):
+        out.assign_vector(weights[j], j * B)
+    return out
+
+
+def perceptron_error(z, y):
+    oh = argmax_one_hot(z)
+    return fix((oh.get_vector() - y) * SCALE)
+
+
+def error_of(Zt, Yt):
+    """Zt: sint Matrix C x B (raw scores), Yt: sint Matrix C x B (bits). Returns the raw error matrix C x B."""
+    z = sfix.Array(C * B)
+    z.assign_vector(fix(Zt.get_vector()))
+    y = Yt.get_vector()
+    if algo == 'softmax':
+        e = softmax_error(z, y, False)
+    elif algo == 'polysoftmax':
+        e = softmax_error(z, y, True)
+    elif algo == 'hardsig':
+        e = hardsig_error(z, y)
+    elif algo == 'mse':
+        e = z.get_vector() - fix(y * SCALE)
+    elif algo == 'perceptron':
+        e = perceptron_error(z, y)
+    else:
+        raise CompilerError('unknown algo ' + algo)
+    E = sint.Matrix(C, B)
+    E.assign_vector(e.v)
+    return E
+
+
+def forward(s):
+    """Scores of batch s: (C x NA) * (B x NA)^T = C x B, exact (integer counts x raw weights)."""
+    return Wt.mul_trans(X[s])
+
+
+def weight_change(E, s):
+    """K * (E * Xb): the matrix product is exact, then one public-constant multiplication with truncation."""
+    if FOLD:                                            # truncate the C x B errors first, then an exact product
+        Ep = sint.Matrix(C, B)
+        Ep.assign_vector(trunc(E.get_vector() * KLR, SHIFT))
+        return (Ep * X[s]).get_vector()
+    G = E * X[s]                                        # C x NA
+    return trunc(G.get_vector() * KLR, SHIFT)
+
+
+def train_step(s):
+    E = error_of(forward(s), Y[s])
+    Wt.assign_vector(Wt.get_vector() - weight_change(E, s))
+
+
+def train_all():
+    @for_range(S)
+    def _(s):
+        train_step(s)
+
+
+def open_matrix(M, tag):
+    @for_range(len(M))
+    def _(i):
+        print_str(tag + ' %s:', i)
+
+        @for_range(M.sizes[1])
+        def _(j):
+            print_str(' %s', M[i][j].reveal())
+        print_ln('')
+
+
+def total(vec):
+    if len(vec) == 1:                                   # Array.sum() needs at least 2 values
+        return vec
+    arr = sint.Array(len(vec))
+    arr.assign_vector(vec)
+    return arr.sum()
+
+
+# ---------------------------------------------------------------- modes
+if mode == 'full':
+    train_all()
+    open_matrix(Wt, 'W')
+elif mode == 'run':
+    train_all()
+    print_ln('RESULT %s', total(Wt.get_vector()).reveal())
+elif mode == 'errcheck':
+    open_matrix(error_of(ZS, Y[0]), 'E')
+elif mode == 'predcheck':
+    z = sfix.Array(C * B)
+    z.assign_vector(fix(forward(0).get_vector()))
+    oh = argmax_one_hot(z)
+    for i in range(B):
+        idx = sum(oh[j * B + i] * j for j in range(C))
+        print_ln('PRED %s %s', i, idx.reveal())
+else:
+    if mode == 'base':
+        res = Wt.get_vector(0, 1)
+    elif mode == 'fwd':
+        res = forward(0).get_vector()
+    elif mode == 'err':
+        res = error_of(ZS, Y[0]).get_vector()
+    elif mode == 'grad':
+        res = weight_change(E0, 0)
+    elif mode == 'step':
+        train_step(0)
+        res = Wt.get_vector()
+    elif mode == 'p_max':
+        z = sfix.Array(C * B)
+        z.assign_vector(fix(ZS.get_vector()))
+        res = class_max(z).v
+    elif mode == 'p_exp':
+        res = exp_exact(fix(ZS.get_vector()) - 1).v                 # d in [-1, 0): the exponent is data in range
+    elif mode == 'p_polyexp':
+        res = exp_poly(fix(ZS.get_vector()) - 1).v
+    elif mode == 'p_div':
+        res = (1 / (fix(ZS.get_vector(0, B)) + 1)).v               # 1 / s for B sums s in [1, 2)
+    elif mode == 'adamcore':
+        m = fix(Wt.get_vector())
+        v = m * m + 0.01
+        res = (m / (mpc_math.sqrt(v) + 0.001)).v
+    elif mode == 'predict':
+        z = sfix.Array(C * B)
+        z.assign_vector(fix(forward(0).get_vector()))
+        res = argmax_one_hot(z).get_vector()
+    else:
+        raise CompilerError('unknown mode ' + mode)
+    print_ln('RESULT %s', total(res).reveal())

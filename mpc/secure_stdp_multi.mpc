@@ -1,0 +1,208 @@
+# Secure STDP training on a CHAIN of images: W and theta stay secret-shared from one image to the next.
+# It is mpc/secure_stdp.mpc (one image) wrapped in a loop over NI images. It mirrors src/stdp.py :: STDPTrainer,
+# which, between two images, does nothing else than what is in this file: u and the input traces start from zero
+# for every image, W and the adaptive thresholds theta carry over, and after every image each neuron's weights
+# are rescaled to sum to w_norm.
+#
+#   compile: ./compile.py -M -R 64 secure_stdp_multi.mpc <mode> <NI> <T> <N> <H> <beta> <thr> <decay> <lr> <x_target> <w_max> <theta_plus> <w_norm> [rn]
+#   rn = round-to-nearest truncation instead of MP-SPDZ's default probabilistic truncation (an open decision)
+#   party 0 (data owner)  : the spike trains of ALL NI images, one stream of NI*T rows of N bits
+#   party 1 (model owner) : the initial weights W (N x H) and thresholds THETA (H), RAW fixed point (x * 2^16)
+#
+# modes: full = the whole chain, then OPENS the winner of every step, theta after every image and the final W
+#               (VALIDATION ONLY: a real run would never open them)
+#        run  = the same computation; opens ONE number, the count of steps where somebody won (the real cost)
+#        base = share the inputs, open one value
+# cost(chain) = cost(run) - cost(base), the same method as the single image.
+mode = program.args[1]
+NI, T, N, H = [int(x) for x in program.args[2:6]]
+BETA, THR, DECAY, LR, XT, WMAX, TPLUS, WNORM = [float(x) for x in program.args[6:14]]
+
+sfix.set_precision(16, 31)
+if len(program.args) > 14 and program.args[14] == 'rn':
+    sfix.round_nearest = True
+SCALE = 2 ** 16
+TPLUS_RAW = int(round(TPLUS * SCALE))
+
+
+def raw_to_fix(v):
+    return sfix._new(v)
+
+
+# ---------------------------------------------------------------- inputs
+S = sint.Matrix(NI * T, N)
+S.input_from(0)
+W = sint.Matrix(N, H)               # raw fixed point; this is the state that is carried from image to image
+W.input_from(1)
+TH = sint.Array(H)                  # raw fixed point; carried too
+TH.input_from(1)
+
+
+# ---------------------------------------------------------------- building blocks (the same as secure_stdp.mpc)
+def max_tree(v):
+    """Maximum of an sfix Array by halving: log2(H) rounds of vector comparisons."""
+    cur, n = v, len(v)
+    while n > 1:
+        h = n // 2
+        a, b = cur.get_vector(0, h), cur.get_vector(h, h)
+        keep_a = a > b
+        new = b + keep_a * (a - b)
+        nxt = sfix.Array(h + n % 2)
+        nxt.assign_vector(new, 0)
+        if n % 2:
+            nxt[h] = cur[n - 1]
+        cur, n = nxt, h + n % 2
+    return cur[0]
+
+
+def first_one(bits):
+    """Keep only the lowest-index 1 of a 0/1 sint vector (ties). Kogge-Stone prefix product of (1 - bit)."""
+    n = len(bits)
+    not_p = sint.Array(n)
+    not_p.assign_vector(1 - bits.get_vector())
+    d = 1
+    while d < n:
+        nxt = sint.Array(n)
+        nxt.assign_vector(not_p.get_vector(0, n))
+        nxt.assign_vector(not_p.get_vector(d, n - d) * not_p.get_vector(0, n - d), d)
+        not_p = nxt
+        d *= 2
+    out = sint.Array(n)
+    out.assign_vector(bits.get_vector())
+    out.assign_vector(bits.get_vector(1, n - 1) * not_p.get_vector(0, n - 1), 1)
+    return out
+
+
+def winner_one_hot(margin):
+    """margin: sfix Array. Returns (one_hot sint Array of 0/1 with at most one 1, any_fired sint)."""
+    m = max_tree(margin)
+    any_fired = m >= 0
+    mv = sfix._new(m.v.expand_to_vector(len(margin)))
+    ge = margin.get_vector() >= mv                       # 1 where margin equals the maximum
+    firsts = sint.Array(len(margin))
+    firsts.assign_vector(ge)
+    firsts = first_one(firsts)
+    oh = sint.Array(len(margin))
+    oh.assign_vector(firsts.get_vector() * any_fired)    # nobody wins if nobody reached the threshold
+    return oh, any_fired
+
+
+def clamp(x, lo, hi):
+    below = x < lo
+    x = x + below * (lo - x)
+    above = x > hi
+    return x + above * (hi - x)
+
+
+def gather(oh):
+    """Column of the winner: sum_j W[i][j] * one_hot[j]. Raw integer product, no truncation."""
+    m = sint.Matrix(H, 1)
+    m.assign_vector(oh.get_vector())
+    return raw_to_fix((W * m).get_vector())
+
+
+def scatter(delta, oh):
+    """W[i][j] += delta[i] * one_hot[j]  (outer product, raw integers)."""
+    d = sint.Matrix(N, 1)
+    d.assign_vector(delta.v)
+    o = sint.Matrix(1, H)
+    o.assign_vector(oh.get_vector())
+    W.assign(W + d * o)
+
+
+def one_step(row, u, tr):
+    """One timestep of one image. `row` is the index into S (image * T + t). Updates u, tr, W and TH in place."""
+    s_vec = S[row].get_vector()
+    tr_new = DECAY * tr.get_vector() + sfix(s_vec)
+    cur = raw_to_fix((S.get_part(row, 1) * W).get_vector())      # spikes are integers: exact, no truncation
+    u_new = BETA * u.get_vector() + cur
+    margin = u_new - (THR + raw_to_fix(TH.get_vector()))
+    marg = sfix.Array(H)
+    marg.assign_vector(margin)
+    oh, any_fired = winner_one_hot(marg)
+    col = gather(oh)
+    delta = (tr_new - XT) * LR * (WMAX - col)                    # STDP: lr * (trace - x_target) * (w_max - w)
+    new_col = clamp(col + delta, 0, WMAX)
+    scatter(new_col - col, oh)
+    TH.assign_vector(TH.get_vector() + oh.get_vector() * TPLUS_RAW)
+    u.assign_vector(u_new - u_new * any_fired)                   # a spike resets every membrane
+    tr.assign_vector(tr_new)
+    return oh, any_fired
+
+
+def normalize():
+    """Rescale every column of W so that it sums to w_norm (secure division, one per neuron)."""
+    acc = sint.Array(H)
+    acc.assign_all(0)
+
+    @for_range(N)
+    def _(i):
+        acc.assign_vector(acc.get_vector() + W[i].get_vector())
+    factor = WNORM / raw_to_fix(acc.get_vector())
+
+    @for_range(N)
+    def _(i):
+        row = raw_to_fix(W[i].get_vector())
+        W[i].assign_vector((row * factor).v)
+
+
+def winner_code(oh):
+    """0 = nobody, j + 1 = neuron j won. A secret bit times a PUBLIC integer is local, so this costs nothing."""
+    code = oh[0] * 1
+    for j in range(1, H):
+        code += oh[j] * (j + 1)
+    return code
+
+
+# ---------------------------------------------------------------- the chain
+validate = mode == 'full'
+nwin = MemValue(sint(0))
+
+
+def chain():
+    u, tr = sfix.Array(H), sfix.Array(N)
+
+    @for_range(NI)
+    def _(img):
+        u.assign_all(0)                                           # a new image: membranes and traces start from zero,
+        tr.assign_all(0)                                          # W and theta are NOT touched
+        if validate:
+            print_str('WIN %s:', img)
+
+        @for_range(T)
+        def _(t):
+            oh, any_fired = one_step(img * T + t, u, tr)
+            nwin.iadd(any_fired)
+            if validate:
+                print_str(' %s', winner_code(oh).reveal())
+        if validate:
+            print_ln('')
+        normalize()
+        if validate:
+            print_str('THETA %s:', img)
+
+            @for_range(H)
+            def _(j):
+                print_str(' %s', TH[j].reveal())
+            print_ln('')
+
+
+if mode == 'full':
+    chain()
+    print_ln('NWIN %s', nwin.reveal())
+
+    @for_range(N)
+    def _(i):
+        print_str('W %s:', i)
+
+        @for_range(H)
+        def _(j):
+            print_str(' %s', W[i][j].reveal())
+        print_ln('')
+elif mode == 'run':
+    chain()
+    print_ln('RESULT %s', nwin.reveal())
+elif mode == 'base':
+    print_ln('RESULT %s', TH[0].reveal())
+else:
+    raise CompilerError('unknown mode ' + mode)

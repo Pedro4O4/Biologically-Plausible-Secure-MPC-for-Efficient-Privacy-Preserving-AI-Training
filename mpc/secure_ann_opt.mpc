@@ -1,0 +1,293 @@
+# Stage 5 (worker F): mpc/secure_ann.mpc with two extra compile-time options for the truncation trade-off study.
+# It is a COPY (the original is untouched); with no extra option it is the same program, so the costs are comparable.
+#   compile: ./compile.py -M -R 64 secure_ann_opt.mpc <mode> <B> <N> <H> <C> <shift> <steps> [rn] [tp] [k<bits>]
+#   tp      program.use_trunc_pr = True (MP-SPDZ's cheaper protocol-level probabilistic truncation: still probabilistic, threat-model L7)
+#   k<bits> bit length given to every explicit truncation (default 47, enough for a product of two sfix(16, 31) numbers). A smaller
+#           value is cheaper but is only correct if every truncated number stays below 2^(bits-1): a DATA-DEPENDENT assumption
+#           (the program does not check it; src/mpc_ann.py::FixedMLP has a strict check for the emulation).
+#
+# Stage 2: the small conventional network (784 -> H -> C, ReLU) on secret shares: inference and SGD training steps.
+#
+#   compile: ./compile.py -M -R 64 secure_ann.mpc <mode> <B> <N> <H> <C> <shift> <steps> [rn]
+#   B     = batch size, N = inputs (784), H = hidden units, C = classes (10)
+#   shift = total truncation of a gradient: 16 (fixed-point scale) + log2(B / lr). The learning rate and 1/B are folded
+#           into ONE truncation, so lr/B must be a power of two (e.g. lr 1/8 and B 32 give shift 16 + 8 = 24).
+#   steps = number of SGD steps in the 'full' and 'run' modes (the weights stay secret-shared between the steps)
+#   rn    = round-to-nearest truncation instead of MP-SPDZ's default probabilistic one (docs/threat-model.md, L7)
+#
+#   party 0 (data owner)  : the images X (steps*B x N, raw fixed point = pixel * 2^16) and the labels (one-hot bits)
+#   party 1 (model owner) : W1 ((N+1) x H) and W2 ((H+1) x C); the last row of each one is the bias. For the
+#                           one-operation benchmarks it also gives helper values that the earlier part of a step
+#                           would have produced: Z1 (B x H), M (B x H bits), HA (B x (H+1)), Z2, D2 (B x C), D1 (B x H).
+#   Every value is a RAW fixed-point integer (x * 2^16); bits are 0/1. A product of two raw values has scale 2^32 and
+#   is brought back with one truncation. A bit times a value is an integer product and needs none.
+#
+#   The network (identical to the plaintext emulation, src/mpc_ann.py :: FixedMLP):
+#       z1 = X W1       h = relu(z1)       z2 = [h 1] W2        loss: squared error on the LINEAR outputs
+#       d2 = z2 - y     dW2 = [h 1]^T d2   d1 = (d2 W2^T) * [z1 > 0]     dW1 = [X 1]^T d1
+#       W <- W - (lr / B) dW
+#   The softmax is replaced by the linear output: the gradient has the same form (output - target) but needs no
+#   exponential and no division. 'loss_relunorm' and 'loss_softmax' only MEASURE what the alternatives would cost.
+#
+# modes:
+#   full   = `steps` SGD steps, then OPENS the logits of every sample, the first batch's pre-activations and the
+#            final weights (VALIDATION ONLY: opening the weights is not private)
+#   run    = the same computation, opens only a constant (0): the real cost of training
+#   infer  = forward pass of one batch, opens the predicted class of every sample (the real output of inference)
+#   base   = share the inputs, open a constant
+#   fwd1 relu fwd2 loss bwd2 delta1 bwd1 update = ONE operation of one training step (see PARTS in src/mpc_ann.py)
+#   argmax = the predicted class of each sample from helper logits
+#   loss_relunorm / loss_softmax = the output-layer gradient if the loss were SecureML's ReLU-normalised softmax /
+#            the real softmax (cost only, not used for training)
+from Compiler import ml
+
+mode = program.args[1]
+B, N, H, C, SHIFT, STEPS = [int(x) for x in program.args[2:8]]
+OPTS = set(program.args[8:])
+RN = 'rn' in OPTS
+if 'tp' in OPTS:
+    program.use_trunc_pr = True
+
+sfix.set_precision(16, 31)
+SCALE = 2 ** 16
+NA, HA_N = N + 1, H + 1             # with the bias row / column
+TRUNC_K = 47                        # a raw product of two sfix(16, 31) values fits in 47 bits (as in Compiler/types.py)
+for _o in OPTS:
+    if _o.startswith('k') and _o[1:].isdigit():
+        TRUNC_K = int(_o[1:])
+
+
+def raw_to_fix(v):
+    return sfix._new(v)
+
+
+def trunc(vec, m):
+    """Bring a vector of raw products back by m bits: probabilistic by default, round-to-nearest with 'rn'."""
+    return vec.round(TRUNC_K, m, nearest=RN, signed=True)
+
+
+# ---------------------------------------------------------------- inputs
+X_ALL = sint.Matrix(STEPS * B, N)
+X_ALL.input_from(0)
+Y_ALL = sint.Matrix(STEPS * B, C)             # one-hot bits
+Y_ALL.input_from(0)
+W1 = sint.Matrix(NA, H)
+W1.input_from(1)
+W2 = sint.Matrix(HA_N, C)
+W2.input_from(1)
+Z1_0 = sint.Matrix(B, H)
+Z1_0.input_from(1)
+M_0 = sint.Matrix(B, H)
+M_0.input_from(1)
+HA_0 = sint.Matrix(B, HA_N)
+HA_0.input_from(1)
+Z2_0 = sint.Matrix(B, C)
+Z2_0.input_from(1)
+D2_0 = sint.Matrix(B, C)
+D2_0.input_from(1)
+D1_0 = sint.Matrix(B, H)
+D1_0.input_from(1)
+
+# the working matrices of one step
+X = sint.Matrix(B, NA)                        # images with the constant 1 appended
+Y = sint.Matrix(B, C)
+Z1 = sint.Matrix(B, H)
+M = sint.Matrix(B, H)
+HA = sint.Matrix(B, HA_N)
+Z2 = sint.Matrix(B, C)
+D2 = sint.Matrix(B, C)
+D1 = sint.Matrix(B, H)
+Z2_LOG = sint.Matrix(STEPS * B, C)
+Z1_LOG = sint.Matrix(B, H)
+
+
+# ---------------------------------------------------------------- building blocks
+def load_batch(step):
+    for b in range(B):
+        X[b].assign_vector(X_ALL[step * B + b].get_vector(), 0)
+        X[b][N] = SCALE
+        Y[b].assign_vector(Y_ALL[step * B + b].get_vector())
+
+
+def set_ones(Mat):
+    for b in range(B):
+        Mat[b][H] = SCALE
+
+
+def relu_forward(Z1m, Mm, HAm):
+    """mask = [z1 > 0] (one secure comparison per entry), h = z1 * mask (one secure multiplication per entry)."""
+    Mm.assign_vector(sfix._new(Z1m.get_vector()) > 0)
+    hm = sint.Matrix(B, H)
+    hm.assign_vector(Z1m.get_vector() * Mm.get_vector())
+    for b in range(B):
+        HAm[b].assign_vector(hm[b].get_vector(), 0)
+    set_ones(HAm)
+
+
+def layer1(Xm, Z1m):
+    Z1m.assign_vector(trunc((Xm * W1).get_vector(), 16))
+
+
+def layer2(HAm, Z2m):
+    Z2m.assign_vector(trunc((HAm * W2).get_vector(), 16))
+
+
+def output_error(Z2m, Ym, D2m):
+    """d2 = z2 - y for the squared-error loss on linear outputs: local."""
+    D2m.assign_vector(Z2m.get_vector() - Ym.get_vector() * SCALE)
+
+
+def hidden_error(D2m, Mm, D1m):
+    """d1 = (d2 W2^T) * [z1 > 0]: a matrix product, one truncation each, then bit x value."""
+    p = D2m * W2.transpose()                                    # B x (H+1); the last column (the bias input) is dropped
+    raw = sint.Matrix(B, H)
+    for b in range(B):
+        raw[b].assign_vector(p[b].get_vector(0, H))
+    D1m.assign_vector(trunc(raw.get_vector(), 16) * Mm.get_vector())
+
+
+def gradients(Xm, D1m, HAm, D2m):
+    """Raw products (scale 2^32): dW1 = X^T d1 ((N+1) x H), dW2 = [h 1]^T d2 ((H+1) x C)."""
+    # an explicit (local) transpose and ONE matrix product: trans_mul loops over the output rows, one round each
+    return (Xm.transpose() * D1m).get_vector(), (HAm.transpose() * D2m).get_vector()
+
+
+def sgd_update(g1, g2):
+    """W <- W - (lr/B) dW: the factor is a power of two, so it is part of the truncation."""
+    W1.assign_vector(W1.get_vector() - trunc(g1, SHIFT))
+    W2.assign_vector(W2.get_vector() - trunc(g2, SHIFT))
+
+
+def train_step(step, log=False):
+    load_batch(step)
+    layer1(X, Z1)
+    relu_forward(Z1, M, HA)
+    layer2(HA, Z2)
+    if log:
+        for b in range(B):
+            Z2_LOG[step * B + b].assign_vector(Z2[b].get_vector())
+            Z1_LOG[b].assign_vector(Z1[b].get_vector())          # the pre-activations of the LAST step
+    output_error(Z2, Y, D2)
+    hidden_error(D2, M, D1)
+    g1, g2 = gradients(X, D1, HA, D2)
+    sgd_update(g1, g2)
+
+
+def argmax_rows(Z2m):
+    """Predicted class of every row (first maximum wins), vectorised over the rows: C - 1 comparisons per row."""
+    cur = [(c, Z2m.get_column(c)) for c in range(C)]
+    while len(cur) > 1:
+        nxt = []
+        for k in range(0, len(cur) - 1, 2):
+            (ia, va), (ib, vb) = cur[k], cur[k + 1]
+            d = vb - va
+            better = sfix._new(d) > 0                       # strictly greater: ties keep the lower class
+            nxt.append((ia + better * (ib - ia), va + better * d))
+        if len(cur) % 2:
+            nxt.append(cur[-1])
+        cur = nxt
+    return cur[0][0]
+
+
+def dump(tag, Mat):
+    """Open a whole matrix at once, then print it row by row ('TAG i: v v v ...')."""
+    R, K = Mat.sizes
+    out = cint.Matrix(R, K)
+    out.assign_vector(Mat.get_vector().reveal())
+
+    @for_range(R)
+    def _(i):
+        print_str('%s %s:', tag, i)
+
+        @for_range(K)
+        def _(j):
+            print_str(' %s', out[i][j])
+        print_ln('')
+
+
+def run_steps(log):
+    @for_range(STEPS)
+    def _(step):
+        train_step(step, log)
+
+
+# ---------------------------------------------------------------- modes
+if mode == 'full':
+    run_steps(True)
+    dump('Z1', Z1_LOG)
+    dump('Z2', Z2_LOG)
+    dump('W1', W1)
+    dump('W2', W2)
+elif mode == 'run':
+    run_steps(False)
+    final = sint.Array(1)
+    final[0] = Z2[0][0]
+    print_ln('RESULT %s', sint(0).reveal())                       # a constant: a cost run opens nothing about the data
+elif mode == 'infer':
+    load_batch(0)
+    layer1(X, Z1)
+    relu_forward(Z1, M, HA)
+    layer2(HA, Z2)
+    pred = argmax_rows(Z2)
+    print_ln('PRED %s', pred.reveal())
+else:
+    res = sint.Array(1)
+    if mode == 'base':
+        res[0] = W1[0][0]
+    elif mode == 'fwd1':
+        load_batch(0)
+        layer1(X, Z1)
+        res[0] = Z1[0][0]
+    elif mode == 'relu':
+        relu_forward(Z1_0, M, HA)
+        res[0] = HA[0][0]
+    elif mode == 'fwd2':
+        layer2(HA_0, Z2)
+        res[0] = Z2[0][0]
+    elif mode == 'loss':
+        load_batch(0)
+        output_error(Z2_0, Y, D2)
+        res[0] = D2[0][0]
+    elif mode == 'bwd2':
+        res[0] = (HA_0.transpose() * D2_0)[0][0]
+    elif mode == 'delta1':
+        hidden_error(D2_0, M_0, D1)
+        res[0] = D1[0][0]
+    elif mode == 'bwd1':
+        load_batch(0)
+        res[0] = (X.transpose() * D1_0)[0][0]
+    elif mode == 'update':
+        # the cost of the two truncations; the products are replaced by public multiples of the weights
+        sgd_update(W1.get_vector() * SCALE, W2.get_vector() * SCALE)
+        res[0] = W1[0][0]
+    elif mode == 'argmax':
+        pred = argmax_rows(Z2_0)
+        tmp = sint.Array(B)
+        tmp.assign_vector(pred)
+        res[0] = tmp.sum()
+    elif mode == 'loss_relunorm':
+        # SecureML-style: p = relu(z) / sum(relu(z)); gradient p - y. One reciprocal per sample.
+        load_batch(0)
+        R = sfix.Matrix(B, C)
+        Zf = sfix._new(Z2_0.get_vector())
+        R.assign_vector(Zf * (Zf > 0))
+        tot = sfix.Array(B)
+        for b in range(B):
+            tot[b] = R[b].sum() + 2 ** -8                  # epsilon: an all-zero row would divide by zero
+        inv = sfix.Array(B)
+        inv.assign_vector(sfix(1).expand_to_vector(B) / tot.get_vector())
+        dd = sfix.Array(B * C)
+        for b in range(B):
+            dd.assign_vector(R[b].get_vector() * inv[b].expand_to_vector(C) - sfix._new(Y[b].get_vector() * SCALE), b * C)
+        res[0] = dd.sum().v
+    elif mode == 'loss_softmax':
+        load_batch(0)
+        dd = sfix.Array(B * C)
+        for b in range(B):
+            row = sfix.Array(C)
+            row.assign_vector(sfix._new(Z2_0[b].get_vector()))
+            dd.assign_vector(ml.softmax(row) - sfix._new(Y[b].get_vector() * SCALE), b * C)
+        res[0] = dd.sum().v
+    else:
+        raise CompilerError('unknown mode ' + mode)
+    print_ln('RESULT %s', sint(0).reveal())                       # the benchmarks open a constant too (the work is still done: res is stored)

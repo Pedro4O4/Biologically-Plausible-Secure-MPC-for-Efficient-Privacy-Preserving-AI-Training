@@ -9,6 +9,7 @@ All parties run as processes on localhost, so nothing here says anything about n
 we compare ROUNDS and DATA SENT, which do not depend on the machine.
 """
 
+import os
 import re
 import subprocess
 import threading
@@ -16,7 +17,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SPDZ = ROOT / "MP-SPDZ"
+# Normally the MP-SPDZ submodule next to the code. Set MPSPDZ_ROOT to use another checkout: two jobs that run at the same
+# time must not share one, because they write the same Player-Data/Input-P*-0 files.
+SPDZ = Path(os.environ.get("MPSPDZ_ROOT", ROOT / "MP-SPDZ"))
 PROGRAM = ROOT / "mpc" / "ops_demo.mpc"
 MODES = ("base", "add", "mul", "cmp")
 _NUM = r"([-+0-9.eE]+)"

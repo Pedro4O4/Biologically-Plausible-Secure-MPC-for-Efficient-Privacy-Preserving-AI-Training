@@ -1,0 +1,337 @@
+# Stage 5 (worker F): the secure STDP chain with every optimisation behind a compile-time flag, so that each variant is
+# measured against the SAME baseline in the SAME harness. With no flag it is mpc/secure_stdp_multi.mpc (checked: same cost).
+#
+#   compile: ./compile.py -M -R 64 secure_stdp_opt.mpc <mode> <NI> <T> <N> <H> <beta> <thr> <decay> <lr> <x_target> <w_max>
+#                         <theta_plus> <w_norm> [flag ...]
+#   inputs are those of secure_stdp_multi.mpc: party 0 the spikes of NI images (NI*T rows of N bits), party 1 the initial W
+#   (N x H) and theta (H) as RAW fixed point (x * 2^16).
+#   modes: full (opens the winners, theta after every image, the final W: VALIDATION ONLY), run (opens one aggregate), base.
+#
+# flags (any combination):
+#   tl  trace as public constants. tr_t = sum_k decay^(t-k) s_k is a sum of public integers times secret bits: LOCAL, no truncation.
+#       lr * (tr_t - x_target) is folded into the same constants at 24 fractional bits, so the STDP change needs ONE truncation
+#       of A * (w_max - w) instead of three (trace, times lr, times (w_max - w)). Also removes the 16-bit quantisation of lr.
+#   cl  lower clamp only. With the config values the update cannot push a weight above w_max (see check_assumptions.py), so the
+#       upper clamp (a comparison and a multiplication per input) is dropped. DEPENDS ON THE CONFIG and on weights <= w_max.
+#   ck  both clamp comparisons use 24-bit numbers instead of sfix's 31 bits. |raw value| < 2^23 (= 128.0) is guaranteed as long as
+#       weights are >= 0 and every column sums to w_norm = 78.4 < 128 (a weight above w_max grows by at most 4 percent per win)
+#   wp  pending write-back. The winner's change d_t is not scattered into W (an N x H outer product per step). It is kept in a
+#       T x N matrix next to the one-hot winners (T x H); the next steps add the pending part to what they read (small matrix
+#       products) and W is updated ONCE per image with one matrix product. Exact: every operation is an integer one.
+#   nt  rescale only the columns that won in this image (at most T of the H), once per column, instead of all H columns.
+#       Same result as rescaling everything IF every column already sums to w_norm at the start of the image (then the others
+#       are multiplied by 1). Duplicate winners are rescaled once.
+#   nn  never rescale the columns (CHANGES the learning rule: no homeostasis of the weight sum; accuracy measured separately)
+#   rn  round-to-nearest truncation (sfix.round_nearest and the explicit truncations)
+#   tp  program.use_trunc_pr (MP-SPDZ's cheaper protocol-level probabilistic truncation: still probabilistic, see threat-model L7)
+mode = program.args[1]
+NI, T, N, H = [int(x) for x in program.args[2:6]]
+BETA, THR, DECAY, LR, XT, WMAX, TPLUS, WNORM = [float(x) for x in program.args[6:14]]
+FLAGS = set(program.args[14:])
+TL, CL, CK, WP, NT, NN = ['tl' in FLAGS, 'cl' in FLAGS, 'ck' in FLAGS, 'wp' in FLAGS, 'nt' in FLAGS, 'nn' in FLAGS]
+RN = 'rn' in FLAGS
+
+sfix.set_precision(16, 31)
+if RN:
+    sfix.round_nearest = True
+if 'tp' in FLAGS:
+    program.use_trunc_pr = True
+SCALE = 2 ** 16
+SCALE24 = 2 ** 24
+TPLUS_RAW = int(round(TPLUS * SCALE))
+WMAX_RAW = int(round(WMAX * SCALE))
+WNORM_RAW = int(round(WNORM * SCALE))
+XT24 = int(round(LR * XT * SCALE24))
+PW24 = [int(round(LR * DECAY ** j * SCALE24)) for j in range(T)]      # lr * decay^j, 24 fractional bits (public)
+TRUNC_K = 47                         # a raw product of two sfix(16, 31) numbers fits in 47 bits
+CK_BITS = 24                         # signed bit length of the comparisons of the lower clamp when 'ck' is set
+
+
+def raw_to_fix(v):
+    return sfix._new(v)
+
+
+def trunc(v, m):
+    """Bring a vector of raw products back by m bits (default: probabilistic; 'rn': round to nearest)."""
+    return v.round(TRUNC_K, m, nearest=RN, signed=True)
+
+
+# ---------------------------------------------------------------- inputs and state
+S = sint.Matrix(NI * T, N)
+S.input_from(0)
+W = sint.Matrix(N, H)               # raw fixed point; carried from image to image
+W.input_from(1)
+TH = sint.Array(H)                  # raw fixed point; carried too
+TH.input_from(1)
+OHM = sint.Matrix(T, H)             # the one-hot winner of every step of the current image (needed by 'wp' and 'nt')
+DM = sint.Matrix(T, N)              # 'wp': the pending change of the winner's column of every step
+AM = sint.Matrix(T, N)              # 'tl': A_t = lr * (trace_t - x_target), raw with 24 fractional bits
+
+
+# ---------------------------------------------------------------- building blocks (the same as secure_stdp_multi.mpc)
+def max_tree(v):
+    cur, n = v, len(v)
+    while n > 1:
+        h = n // 2
+        a, b = cur.get_vector(0, h), cur.get_vector(h, h)
+        keep_a = a > b
+        new = b + keep_a * (a - b)
+        nxt = sfix.Array(h + n % 2)
+        nxt.assign_vector(new, 0)
+        if n % 2:
+            nxt[h] = cur[n - 1]
+        cur, n = nxt, h + n % 2
+    return cur[0]
+
+
+def first_one(bits):
+    n = len(bits)
+    not_p = sint.Array(n)
+    not_p.assign_vector(1 - bits.get_vector())
+    d = 1
+    while d < n:
+        nxt = sint.Array(n)
+        nxt.assign_vector(not_p.get_vector(0, n))
+        nxt.assign_vector(not_p.get_vector(d, n - d) * not_p.get_vector(0, n - d), d)
+        not_p = nxt
+        d *= 2
+    out = sint.Array(n)
+    out.assign_vector(bits.get_vector())
+    out.assign_vector(bits.get_vector(1, n - 1) * not_p.get_vector(0, n - 1), 1)
+    return out
+
+
+def winner_one_hot(margin):
+    m = max_tree(margin)
+    any_fired = m >= 0
+    mv = sfix._new(m.v.expand_to_vector(len(margin)))
+    ge = margin.get_vector() >= mv
+    firsts = sint.Array(len(margin))
+    firsts.assign_vector(ge)
+    firsts = first_one(firsts)
+    oh = sint.Array(len(margin))
+    oh.assign_vector(firsts.get_vector() * any_fired)
+    return oh, any_fired
+
+
+def below_zero(x_raw):
+    """Secret bits [x < 0] for a raw vector. 'ck': 24-bit comparison; otherwise the sfix comparison (31 bits) of the baseline."""
+    if CK:
+        return x_raw.__lt__(0, bit_length=CK_BITS - 1)
+    return sfix._new(x_raw) < 0
+
+
+def above_wmax(x_raw):
+    if CK:
+        return x_raw.__gt__(WMAX_RAW, bit_length=CK_BITS - 1)
+    return sfix._new(x_raw) > WMAX
+
+
+def clamp_raw(x):
+    """Baseline: keep a weight in [0, w_max], two comparisons. 'cl': only the lower one."""
+    below = below_zero(x)
+    x = x - below * x
+    if not CL:
+        above = above_wmax(x)
+        x = x + above * (WMAX_RAW - x)
+    return x
+
+
+def column_of(oh):
+    """The winner's column of the weights as RAW integers: sum_j W[i][j] * one_hot[j] (+ the pending changes of this image)."""
+    ohc = sint.Matrix(H, 1)
+    ohc.assign_vector(oh.get_vector())
+    col = (W * ohc).get_vector()
+    if WP:
+        g = sint.Matrix(1, T)
+        g.assign_vector((OHM * ohc).get_vector())                  # g[t'] = one_hot(t') . one_hot(now), 0 for steps not yet done
+        col = col + (g * DM).get_vector()
+    return col
+
+
+def scatter_now(delta_raw, oh):
+    d = sint.Matrix(N, 1)
+    d.assign_vector(delta_raw)
+    o = sint.Matrix(1, H)
+    o.assign_vector(oh.get_vector())
+    W.assign(W + d * o)
+
+
+def current_of(row):
+    cur = (S.get_part(row, 1) * W).get_vector()                    # spikes are integers: exact, no truncation
+    if WP:
+        s_col = sint.Matrix(N, 1)
+        s_col.assign_vector(S[row].get_vector())
+        c = sint.Matrix(1, T)
+        c.assign_vector((DM * s_col).get_vector())                 # c[t'] = s_now . d_t'
+        cur = cur + (c * OHM).get_vector()
+    return raw_to_fix(cur)
+
+
+def build_A(img):
+    """'tl': A_t for every t of image img, local (public integer times secret bit, summed)."""
+    rows = [S[img * T + k].get_vector() for k in range(T)]
+    for t in range(T):
+        acc = rows[0] * PW24[t]
+        for k in range(1, t + 1):
+            acc = acc + rows[k] * PW24[t - k]
+        AM[t].assign_vector(acc - XT24)
+
+
+def one_step(img, t, u, tr):
+    row = img * T + t
+    if not TL:
+        tr_new = DECAY * tr.get_vector() + sfix(S[row].get_vector())
+    cur = current_of(row)
+    u_new = BETA * u.get_vector() + cur
+    margin = u_new - (THR + raw_to_fix(TH.get_vector()))
+    marg = sfix.Array(H)
+    marg.assign_vector(margin)
+    oh, any_fired = winner_one_hot(marg)
+    col = column_of(oh)                                            # raw sint vector
+    if TL:
+        delta = trunc(AM[t].get_vector() * (WMAX_RAW - col), 24)
+    else:
+        delta = ((tr_new - XT) * LR * (WMAX - raw_to_fix(col))).v
+    new_col = clamp_raw(col + delta)
+    d_raw = new_col - col
+    if WP:
+        DM[t].assign_vector(d_raw)
+    else:
+        scatter_now(d_raw, oh)
+    if WP or NT:
+        OHM[t].assign_vector(oh.get_vector())
+    TH.assign_vector(TH.get_vector() + oh.get_vector() * TPLUS_RAW)
+    u.assign_vector(u_new - u_new * any_fired)
+    if not TL:
+        tr.assign_vector(tr_new)
+    return oh, any_fired
+
+
+def normalize_all():
+    acc = sint.Array(H)
+    acc.assign_all(0)
+
+    @for_range(N)
+    def _(i):
+        acc.assign_vector(acc.get_vector() + W[i].get_vector())
+    factor = WNORM / raw_to_fix(acc.get_vector())
+
+    @for_range(N)
+    def _(i):
+        row = raw_to_fix(W[i].get_vector())
+        W[i].assign_vector((row * factor).v)
+
+
+def normalize_touched():
+    """Rescale the columns that won in this image: gather them (N x T), one secure division for T sums, rescale, scatter back."""
+    OHT = OHM.transpose()                                          # H x T
+    Wc = W * OHT                                                   # N x T: the winner column of every step (raw integers)
+    acc = sint.Array(T)
+    acc.assign_all(0)
+
+    @for_range(N)
+    def _(i):
+        acc.assign_vector(acc.get_vector() + Wc[i].get_vector())
+    anyv = sint.Array(T)
+    anyv.assign_all(0)
+
+    @for_range(H)
+    def _(j):
+        anyv.assign_vector(anyv.get_vector() + OHT[j].get_vector())
+    den = acc.get_vector() + (1 - anyv.get_vector()) * WNORM_RAW   # a step without winner has an all-zero column: avoid 0/0
+    factor = WNORM / raw_to_fix(den)
+    # a neuron that won several times must be rescaled once: first[u] = 1 if no earlier step had the same winner
+    G = OHM * OHT                                                  # T x T: G[u][v] = 1 if steps u and v have the same winner
+    cnt = sint.Array(T)
+    cnt[0] = sint(0)
+    for u in range(1, T):
+        tmp = sint.Array(u)
+        tmp.assign_vector(G[u].get_vector(0, u))
+        cnt[u] = tmp[0] if u == 1 else tmp.sum()
+    again = cnt.get_vector().__gt__(0, bit_length=7)               # 0 <= cnt < T: tiny comparisons
+    fm1 = (factor.v - SCALE) * (1 - again)                         # (factor - 1) for the first occurrence, 0 for repeats
+    FM = sint.Matrix(N, T)
+
+    @for_range(N)
+    def _(i):
+        FM[i].assign_vector(fm1)
+    Dn = sint.Matrix(N, T)
+    Dn.assign_vector(trunc(Wc.get_vector() * FM.get_vector(), 16))   # the change col * (factor - 1), one truncation per entry
+    W.assign(W + Dn * OHM)
+
+
+def flush_pending():
+    W.assign(W + DM.transpose() * OHM)
+
+
+def winner_code(oh):
+    code = oh[0] * 1
+    for j in range(1, H):
+        code += oh[j] * (j + 1)
+    return code
+
+
+# ---------------------------------------------------------------- the chain
+validate = mode == 'full'
+nwin = MemValue(sint(0))
+
+
+def chain():
+    u, tr = sfix.Array(H), sfix.Array(N)
+
+    @for_range(NI)
+    def _(img):
+        u.assign_all(0)
+        tr.assign_all(0)
+        if WP:
+            DM.assign_all(0)
+        if WP or NT:
+            OHM.assign_all(0)
+        if TL:
+            build_A(img)
+        if validate:
+            print_str('WIN %s:', img)
+
+        @for_range(T)
+        def _(t):
+            oh, any_fired = one_step(img, t, u, tr)
+            nwin.iadd(any_fired)
+            if validate:
+                print_str(' %s', winner_code(oh).reveal())
+        if validate:
+            print_ln('')
+        if WP:
+            flush_pending()
+        if NT:
+            normalize_touched()
+        elif not NN:
+            normalize_all()
+        if validate:
+            print_str('THETA %s:', img)
+
+            @for_range(H)
+            def _(j):
+                print_str(' %s', TH[j].reveal())
+            print_ln('')
+
+
+if mode == 'full':
+    chain()
+    print_ln('NWIN %s', nwin.reveal())
+
+    @for_range(N)
+    def _(i):
+        print_str('W %s:', i)
+
+        @for_range(H)
+        def _(j):
+            print_str(' %s', W[i][j].reveal())
+        print_ln('')
+elif mode == 'run':
+    chain()
+    print_ln('RESULT %s', nwin.reveal())
+elif mode == 'base':
+    print_ln('RESULT %s', TH[0].reveal())
+else:
+    raise CompilerError('unknown mode ' + mode)
