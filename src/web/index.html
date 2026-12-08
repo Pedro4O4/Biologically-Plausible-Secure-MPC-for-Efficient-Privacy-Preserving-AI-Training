@@ -72,6 +72,8 @@ input[type=range]{accent-color:var(--accent);width:170px;vertical-align:middle}
 .kvhead{grid-column:1/-1;color:var(--accent);font-size:10.5px;text-transform:uppercase;letter-spacing:.08em;margin-top:4px}
 /* ---- Phase 5: secret sharing lab ---- */
 .c3{grid-column:span 3}.c5{grid-column:span 5}.c9{grid-column:span 9}.c12{grid-column:span 12}
+#view-1{grid-template-rows:330px 330px 340px;overflow:auto;align-content:start}
+@media (max-width:1000px){#view-1{grid-template-rows:none;grid-auto-rows:auto}}
 #view-5{grid-template-rows:500px 360px 330px;overflow:auto;align-content:start}
 @media (max-width:1000px){#view-5{grid-template-rows:none;grid-auto-rows:auto}.c3,.c5,.c9{grid-column:span 12}}
 .seg{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 6px}
@@ -148,8 +150,8 @@ select{background:var(--bg);color:var(--ink);border:1px solid var(--line);border
       <input type="number" id="index" min="0" value="0">
       <button id="next" type="button">&rarr;</button>
       <button id="random" type="button">Random</button></span>
-    <span><label>Spikes</label><button id="resample" type="button">Resample</button></span>
-    <span><label>Timestep <span id="step-o" class="mono"></span></label>
+    <span id="ctl-spikes"><label>Spikes</label><button id="resample" type="button">Resample</button></span>
+    <span id="ctl-step"><label>Timestep <span id="step-o" class="mono"></span></label>
       <input type="range" id="step" min="0" max="24" value="0">
       <button id="play" class="primary" type="button">Play</button></span>
   </div>
@@ -232,6 +234,11 @@ select{background:var(--bg);color:var(--ink);border:1px solid var(--line);border
       <h2>Cost numbers <small>to compare with the SNN and MPC later</small></h2>
       <div class="stats" id="ann-cost"></div>
       <div class="note">Every ReLU is a comparison (x &gt; 0). Under MPC, comparisons are the expensive operation, so we write this number down now.</div>
+    </section>
+    <section class="panel c12">
+      <h2>The trained ANN on one test image <small>pick the image with the Test image controls above</small></h2>
+      <div class="cv"><canvas id="ann-pipe"></canvas></div>
+      <div class="note" id="ann-pipe-note"></div>
     </section>
   </div>
 
@@ -529,9 +536,10 @@ $('phases').addEventListener('click', e => {
 function setView(v) {
   view = v;
   [0, 1, 2, 3, 4, 5, 6, 7].forEach(i => $('view-' + i).hidden = i !== v);
-  $('controls-0').hidden = v === 1 || v === 5;
+  $('controls-0').hidden = v === 5;
+  $('ctl-spikes').hidden = $('ctl-step').hidden = v === 1;   // the ANN has no spikes and no timesteps
   renderChips();
-  if (v === 1) pollAnn();
+  if (v === 1) { pollAnn(); loadAnnPredict(); }
   if (v === 2) loadLif();
   if (v === 3) { pollStdp(); loadStdpRun(); }
   if (v === 4) { pollAnn(); pollReadout(); loadRdPredict(); }
@@ -575,6 +583,7 @@ async function load() {
   if (view === 2) loadLif();
   if (view === 3) loadStdpRun();
   if (view === 4) loadRdPredict();
+  if (view === 1) loadAnnPredict();
 }
 
 function drawStats() {
@@ -1096,6 +1105,52 @@ async function pollAnn() {
   if (view === 1) drawAnn();
   clearTimeout(annTimer);
   if (ANN.job.running) annTimer = setTimeout(pollAnn, 500);
+  else if (view === 1 && ANN.result && !AP) loadAnnPredict();
+}
+
+// The trained ANN on the image chosen in the Test image controls (no spikes: it reads the 784 pixels directly).
+let AP = null;
+async function loadAnnPredict() {
+  if (!CFG) return;
+  if (!ANN.result || ANN.job.running) { AP = null; if (view === 1) drawAnnPipe(); return; }
+  try { AP = await api('/api/ann/predict', {index: +$('index').value}); } catch (e) { showErr(e); return; }
+  hideErr(); $('index').value = AP.index;
+  if (view === 1) drawAnnPipe();
+}
+
+function drawAnnPipe() {
+  const {c, w, h} = fit($('ann-pipe'));
+  if (!AP) { emptyMsg(c, w, h, 'Train the ANN to see what it predicts for one image'); $('ann-pipe-note').textContent = ''; return; }
+  const lab = 16, tile = Math.max(40, Math.min(h - lab - 6, w * 0.16)), ty = (h - lab - tile) / 2;
+  c.font = '10.5px ' + css('--mono');
+  c.imageSmoothingEnabled = false;
+  c.drawImage(tileCanvas(i => AP.image[i]), 4, ty, tile, tile);
+  c.fillStyle = css('--muted'); c.textAlign = 'center'; c.textBaseline = 'top';
+  c.fillText(`digit ${AP.label}`, 4 + tile / 2, ty + tile + 3);
+  c.textBaseline = 'middle'; c.textAlign = 'center';
+  // Hidden layer: 100 ReLU outputs, one bar each
+  const hx = tile + 36, hw = (w - hx - 6) * 0.58, ph = h - lab - 12, hm = Math.max(...AP.hidden, 1e-9), n = AP.hidden.length, bw = hw / n;
+  c.fillText('→', tile + 18, ty + tile / 2);
+  for (let k = 0; k < n; k++) {
+    const bh = AP.hidden[k] / hm * ph;
+    c.fillStyle = css('--hidden'); c.globalAlpha = AP.hidden[k] > 0 ? 1 : 0.25;
+    c.fillRect(hx + k * bw, 8 + ph - Math.max(bh, 1), Math.max(bw - 1, 1), Math.max(bh, 1)); c.globalAlpha = 1;
+  }
+  c.fillStyle = css('--muted'); c.textBaseline = 'top'; c.textAlign = 'center';
+  c.fillText(`${n} hidden units after ReLU`, hx + hw / 2, h - lab + 2);
+  // Output layer: 10 scores shown as softmax probabilities
+  const ox = hx + hw + 36, ow = (w - ox - 6) / 10;
+  c.textBaseline = 'middle'; c.fillText('→', hx + hw + 18, ty + tile / 2);
+  for (let k = 0; k < 10; k++) {
+    const p = AP.probs[k], bh = p * ph, x = ox + k * ow;
+    c.fillStyle = k === AP.pred ? (AP.pred === AP.label ? css('--hidden') : css('--output')) : css('--input');
+    c.globalAlpha = k === AP.pred ? 1 : 0.55; c.fillRect(x + 2, 8 + ph - bh, ow - 4, bh); c.globalAlpha = 1;
+    c.fillStyle = k === AP.label ? css('--spike') : css('--muted'); c.textBaseline = 'top'; c.fillText(k, x + ow / 2, h - lab + 2);
+  }
+  $('ann-pipe-note').textContent = `Test image #${AP.index}, true digit ${AP.label}. ${AP.active_pixels} of 784 pixels are non-zero, but all 784 are multiplied anyway. ` +
+    `${AP.hidden_active} of ${n} hidden units are above zero after ReLU, but every one of the ${n} needs the comparison (x > 0). ` +
+    `Predicted ${AP.pred} (${(AP.probs[AP.pred] * 100).toFixed(0)}% after softmax, which is only for display: the prediction is the largest of the 10 scores). ` +
+    `The ANN always does ${AP.multiplications.toLocaleString('en-US')} multiplications per image, whatever the image looks like.`;
 }
 
 function emptyMsg(c, w, h, msg) {
@@ -1208,6 +1263,7 @@ function drawAnn() {
   }
   drawPerClass(res && res.test.per_class);
   drawConfusion(res && res.test.confusion);
+  drawAnnPipe();
 
   const last = hist[hist.length - 1];
   const cost = res ? res.cost : null;
@@ -1221,7 +1277,7 @@ function drawAnn() {
   ].map(([a, b]) => `<div class="stat"><b>${a}</b><span>${b}</span></div>`).join('');
 }
 
-$('ann-train').onclick = async () => { try { await api('/api/ann/train', {}); hideErr(); } catch (e) { showErr(e); return; } pollAnn(); };
+$('ann-train').onclick = async () => { AP = null; try { await api('/api/ann/train', {}); hideErr(); } catch (e) { showErr(e); return; } pollAnn(); };
 $('ann-stop').onclick = async () => { await api('/api/ann/stop', {}); };
 
 // ---------------- Phase 5: secret sharing lab ----------------

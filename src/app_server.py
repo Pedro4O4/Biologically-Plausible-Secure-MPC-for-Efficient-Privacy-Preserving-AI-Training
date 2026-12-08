@@ -20,7 +20,7 @@ from pathlib import Path
 
 import torch
 
-from ann_model import train_ann
+from ann_model import ANN, train_ann
 from config_loader import load_config
 from data import load_mnist, make_splits
 from encoding import rate_encode
@@ -92,6 +92,44 @@ def ann_start():
 
 def ann_status():
     return {"job": {**ANN_JOB, "history": list(ANN_JOB["history"])}, "result": ANN_RESULT}
+
+
+_ann_cache = {"stamp": None, "model": None}
+
+
+def _ann_model():
+    """The saved ANN (results/ann/model.pt), read only. Reloaded when the file changes."""
+    path = ANN_DIR / "model.pt"
+    if ANN_JOB["running"]:
+        raise RuntimeError("The ANN is training. Wait for it to finish.")
+    if ANN_RESULT is None or not path.exists():
+        raise RuntimeError("Train the ANN first (Phase 1 tab).")
+    stamp = path.stat().st_mtime_ns
+    if _ann_cache["stamp"] != stamp:
+        arch = CONFIG["architecture"]
+        model = ANN(arch["num_inputs"], arch["num_hidden"], arch["num_outputs"])
+        model.load_state_dict(torch.load(path, map_location="cpu"))
+        model.eval()
+        _ann_cache.update(stamp=stamp, model=model)
+    return _ann_cache["model"]
+
+
+def ann_predict(index):
+    """The trained ANN on one test image: pixels -> Linear -> ReLU -> Linear -> 10 scores."""
+    model = _ann_model()
+    index = max(0, min(int(index), len(IMAGES) - 1))
+    with torch.no_grad():
+        hidden = torch.relu(model.fc1(IMAGES[index][None]))[0]
+        scores = model.fc2(hidden[None])[0]
+    probs = torch.softmax(scores, dim=0)          # for display only; the prediction is argmax(scores)
+    n_in, n_hid, n_out = (CONFIG["architecture"][k] for k in ("num_inputs", "num_hidden", "num_outputs"))
+    return {"index": index, "label": int(LABELS[index]), "pred": int(scores.argmax()),
+            "probs": [round(v, 4) for v in probs.tolist()],
+            "hidden": [round(v, 4) for v in hidden.tolist()],
+            "image": (IMAGES[index] * 255).round().int().tolist(),
+            "active_pixels": int((IMAGES[index] > 0).sum()),
+            "hidden_active": int((hidden > 0).sum()),
+            "multiplications": n_in * n_hid + n_hid * n_out}
 
 
 # ---------- Phase 3: STDP learning job ----------
@@ -550,6 +588,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"started": mpc_real.start(int(body.get("a", 0)), int(body.get("b", 0)))})
             if self.path == "/api/ann/train":
                 return self._json({"started": ann_start()})
+            if self.path == "/api/ann/predict":
+                return self._json(ann_predict(body.get("index", 0)))
             if self.path == "/api/ann/stop":
                 _ann_stop.set()
                 return self._json({"ok": True})

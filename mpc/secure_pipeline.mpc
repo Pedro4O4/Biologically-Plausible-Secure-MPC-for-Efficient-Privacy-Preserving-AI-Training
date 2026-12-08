@@ -1,0 +1,248 @@
+# Secure SNN pipeline after STDP: hidden spike counts -> readout training -> test predictions, ALL on secret shares.
+# Closes the gap of mpc/secure_e2e.mpc, which opened W and theta after the STDP chain and computed the features in plaintext.
+#
+#   compile: ./compile.py -M -R 64 secure_pipeline.mpc <mode> <NTR> <NTE> <T> <N> <H> <beta> <thr> <B> <lr> <order-hash> [rn]
+#     NTR / NTE  training / test images,  T timesteps,  N inputs,  H hidden neurons
+#     beta, thr  the LIF leak and the base threshold of learning/inference (the threshold of neuron i is thr + theta_i)
+#     B, lr      readout batch size and learning rate (squared-error SGD, the rule chosen in docs/reports/secure_readout.md)
+#     order-hash the PUBLIC batch order of the readout, read at compile time from Player-Data/pipeline-order-<hash>.json:
+#                a list of S lists of B training-image indices
+#     rn         round-to-nearest truncation instead of MP-SPDZ's default probabilistic truncation
+#
+# Roles (3 parties, replicated ring, 64-bit): party 0 = data owner (spike trains of the training and test images, training labels),
+# party 1 = model owner (only in mode `init`: W and theta for tests), party 2 = no input.
+# The trained hidden layer comes from the STDP chain as SECRET SHARES in each party's persistence file (the layout of
+# mpc/secure_e2e.mpc: W at share position 0, theta at position N*H, raw fixed point = value * 2^16). Reading it is local.
+#
+# modes (all read the same inputs, so cost(stage) = cost(mode) - cost(previous mode))
+#   init   party 1 shares W and theta and every party writes its shares to its persistence file (tests only). Opens nothing.
+#   base   inputs + persistence read, opens one value
+#   feat   + hidden spike counts of all training and test images (winner-take-all forward pass, no learning), opens one value
+#   ro     + readout training on the secret counts and labels, opens one value
+#   run    + test predictions: OPENS ONLY the predicted class of every test image   (the real pipeline)
+#   full   the same as run, and ALSO OPENS the counts and the readout weights (VALIDATION ONLY, to compare with plaintext)
+#
+# Only compile-time constants decide control flow; there is no `if` or loop on a secret value.
+import json
+
+mode = program.args[1]
+NTR, NTE, T, N, H = [int(x) for x in program.args[2:7]]
+BETA, THR = float(program.args[7]), float(program.args[8])
+B = int(program.args[9])
+LR = float(program.args[10])
+ORDER = json.load(open('Player-Data/pipeline-order-%s.json' % program.args[11]))   # written by src/mpc_pipeline.py
+FLAGS = set(program.args[12:])
+RN = 'rn' in FLAGS
+
+C = 10                                   # classes
+NA = H + 1                               # counts + the constant 1 of the bias
+S_STEPS = len(ORDER)
+sfix.set_precision(16, 31)
+if RN:
+    sfix.round_nearest = True
+SCALE = 2 ** 16
+SHIFT = 24                               # the readout learning rate is the public integer K / 2^24
+KLR = int(round(LR / B * 2 ** SHIFT))
+TRUNC_K = 62
+POS_W, POS_TH = 0, N * H
+
+for row in ORDER if mode != 'init' else []:
+    if len(row) != B or not all(0 <= i < NTR for i in row):
+        raise CompilerError('the batch order does not match B / NTR')
+
+W = sint.Matrix(N, H)
+TH = sint.Array(H)
+
+
+# ---------------------------------------------------------------- the winner-take-all forward pass (blocks of mpc/secure_e2e.mpc)
+def max_tree(v):
+    cur, n = v, len(v)
+    while n > 1:
+        h = n // 2
+        a, b = cur.get_vector(0, h), cur.get_vector(h, h)
+        keep_a = a > b
+        new = b + keep_a * (a - b)
+        nxt = sfix.Array(h + n % 2)
+        nxt.assign_vector(new, 0)
+        if n % 2:
+            nxt[h] = cur[n - 1]
+        cur, n = nxt, h + n % 2
+    return cur[0]
+
+
+def first_one(bits):
+    n = len(bits)
+    not_p = sint.Array(n)
+    not_p.assign_vector(1 - bits.get_vector())
+    d = 1
+    while d < n:
+        nxt = sint.Array(n)
+        nxt.assign_vector(not_p.get_vector(0, n))
+        nxt.assign_vector(not_p.get_vector(d, n - d) * not_p.get_vector(0, n - d), d)
+        not_p = nxt
+        d *= 2
+    out = sint.Array(n)
+    out.assign_vector(bits.get_vector())
+    out.assign_vector(bits.get_vector(1, n - 1) * not_p.get_vector(0, n - 1), 1)
+    return out
+
+
+def winner_one_hot(margin):
+    """One-hot of the neuron furthest above its threshold (the first one on ties), all zeros if nobody reached it."""
+    m = max_tree(margin)
+    any_fired = m >= 0
+    mv = sfix._new(m.v.expand_to_vector(len(margin)))
+    ge = margin.get_vector() >= mv
+    firsts = sint.Array(len(margin))
+    firsts.assign_vector(ge)
+    firsts = first_one(firsts)
+    oh = sint.Array(len(margin))
+    oh.assign_vector(firsts.get_vector() * any_fired)
+    return oh, any_fired
+
+
+def counts_of(S, NI, CNT):
+    """CNT[img] = number of timesteps neuron j won, for every image (integers 0..T). Same rule as LIFLayer.spike_counts."""
+    thr = sfix.Array(H)
+    thr.assign_vector(THR + sfix._new(TH.get_vector()))
+    u = sfix.Array(H)
+    acc = sint.Array(H)
+
+    @for_range(NI)
+    def _(img):
+        u.assign_all(0)
+        acc.assign_all(0)
+
+        @for_range(T)
+        def _(t):
+            cur = sfix._new((S.get_part(img * T + t, 1) * W).get_vector())    # spikes are integers: exact, no truncation
+            u_new = BETA * u.get_vector() + cur
+            marg = sfix.Array(H)
+            marg.assign_vector(u_new - thr.get_vector())
+            oh, any_fired = winner_one_hot(marg)
+            acc.assign_vector(acc.get_vector() + oh.get_vector())
+            u.assign_vector(u_new - u_new * any_fired)                         # a winner resets every membrane
+        CNT[img].assign_vector(acc.get_vector())
+
+
+# ---------------------------------------------------------------- the readout (arithmetic of mpc/secure_readout.mpc, algo mse)
+def augmented(CNT, rows):
+    X = sint.Matrix(len(rows), NA)
+    for k, i in enumerate(rows):
+        X[k].assign_vector(CNT[i].get_vector(), 0)
+        X[k][H] = sint(1)
+    return X
+
+
+def train_readout(CNT, Y):
+    """Squared-error SGD, Wt (C x NA raw fixed point) starts at 0:  Z = Wt Xb^T,  E = Z - Y,  Wt -= trunc(K (E Xb), 24)."""
+    Wt = sint.Matrix(C, NA)
+    Wt.assign_all(0)
+    for s in range(S_STEPS):
+        rows = ORDER[s]
+        Xb = augmented(CNT, rows)
+        Yb = sint.Matrix(C, B)
+        for k, i in enumerate(rows):
+            for c in range(C):
+                Yb[c][k] = Y[i][c]
+        Z = Wt.mul_trans(Xb)                                   # C x B, exact: integer counts x raw weights
+        E = sint.Matrix(C, B)
+        E.assign_vector(Z.get_vector() - Yb.get_vector() * SCALE)
+        G = E * Xb                                             # C x NA, exact
+        Wt.assign_vector(Wt.get_vector() - (G.get_vector() * KLR).round(TRUNC_K, SHIFT, nearest=RN))
+    return Wt
+
+
+def argmax_one_hot(z, n):
+    """z: sfix Array C*n (class-major). One-hot of the largest score of every sample, the lower class on ties."""
+    keeps, cur, m = [], z, C
+    while m > 1:
+        h = m // 2
+        x, y = cur.get_vector(0, h * n), cur.get_vector(h * n, h * n)
+        keep_x = 1 - (y > x)
+        keeps.append((m, h, keep_x))
+        nxt = sfix.Array((h + m % 2) * n)
+        nxt.assign_vector(y + keep_x * (x - y), 0)
+        if m % 2:
+            nxt.assign_vector(cur.get_vector((m - 1) * n, n), h * n)
+        cur, m = nxt, h + m % 2
+    weights = [sint(1, size=n)]
+    for (m, h, keep_x) in reversed(keeps):
+        new = [None] * m
+        for i in range(h):
+            new[i] = weights[i] * keep_x.get_vector(i * n, n)
+            new[i + h] = weights[i] - new[i]
+        if m % 2:
+            new[m - 1] = weights[h]
+        weights = new
+    return weights
+
+
+def predict(Wt, CNT, n):
+    Z = Wt.mul_trans(augmented(CNT, list(range(n))))          # C x n
+    z = sfix.Array(C * n)
+    z.assign_vector(sfix._new(Z.get_vector()))
+    w = argmax_one_hot(z, n)
+    pred = w[1] * 1
+    for c in range(2, C):
+        pred = pred + w[c] * c
+    return pred
+
+
+# ---------------------------------------------------------------- output
+def print_table(vec, rows, cols, tag):
+    """Open a whole vector in ONE batch, then print it row by row (printing does not communicate)."""
+    opened = cint.Array(rows * cols)
+    opened.assign_vector(vec.reveal())
+
+    @for_range(rows)
+    def _(i):
+        print_str(tag + ' %s:', i)
+        for j in range(cols):
+            print_str(' %s', opened[i * cols + j])
+        print_ln('')
+
+
+def open_one(v):
+    print_ln('AGG %s', v.reveal())
+
+
+# ---------------------------------------------------------------- modes
+if mode == 'init':
+    W.input_from(1)
+    TH.input_from(1)
+    W.write_to_file(POS_W)
+    TH.write_to_file(POS_TH)
+    print_ln('INITDONE')
+else:
+    STR = sint.Matrix(NTR * T, N)
+    STR.input_from(0)
+    YTR = sint.Matrix(NTR, C)
+    YTR.input_from(0)
+    STE = sint.Matrix(NTE * T, N)
+    STE.input_from(0)
+    W.read_from_file(POS_W)
+    TH.read_from_file(POS_TH)
+    CNTR = sint.Matrix(NTR, H)
+    CNTE = sint.Matrix(NTE, H)
+    if mode == 'base':
+        open_one(sint(0))
+    elif mode == 'feat':
+        counts_of(STR, NTR, CNTR)
+        counts_of(STE, NTE, CNTE)
+        open_one(CNTR[0].sum() + CNTE[0].sum())
+    elif mode in ('ro', 'run', 'full'):
+        counts_of(STR, NTR, CNTR)
+        counts_of(STE, NTE, CNTE)
+        Wt = train_readout(CNTR, YTR)
+        if mode == 'ro':
+            open_one(Wt[0].sum())
+        else:
+            print_table(predict(Wt, CNTE, NTE), 1, NTE, 'PRED')
+            if mode == 'full':
+                print_table(CNTR.get_vector(), NTR, H, 'CNTR')
+                print_table(CNTE.get_vector(), NTE, H, 'CNTE')
+                print_table(Wt.get_vector(), C, NA, 'WT')
+    else:
+        raise CompilerError('unknown mode ' + mode)
+    print_ln('PIPEDONE')
