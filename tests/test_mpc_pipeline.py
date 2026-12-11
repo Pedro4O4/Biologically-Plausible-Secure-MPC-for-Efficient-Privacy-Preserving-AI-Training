@@ -85,5 +85,38 @@ class TestSecure(unittest.TestCase):
         self.assertTrue(torch.equal(pred, P.predict_raw(Wsec, cte)))
 
 
+@unittest.skipUnless(mpc_real.available()[0], "MP-SPDZ is not built")
+class TestSecureBlocks(unittest.TestCase):
+    def test_blocks_keep_counts_and_readout_as_shares_and_match_plaintext(self):
+        ntot, blk, nte = 6, 3, 4
+        W, theta = tiny_model(1)
+        epochs = 2
+        order = P.sequential_order(ntot, B, epochs)
+        args = (T, N, H, NEURON["beta"], THR, B, LR, epochs)
+        P.init_model_blocks(W, theta, *args, ntot)
+        tr, ytr = tiny_data(ntot, 3)
+        te, _ = tiny_data(nte, 4)
+        layer = LIFLayer(N, H, NEURON)
+        layer.W, layer.theta = W.clone(), theta.clone()
+        ctr, cte = P.plain_counts(layer, tr, THR), P.plain_counts(layer, te, THR)
+
+        for off in range(0, ntot, blk):                       # training counts, block by block, kept as shares
+            P.write_block_spikes(tr[off:off + blk])
+            text, _, _ = P.run_block("fblock", blk, off, ntot, *args, flags=("val",))
+            self.assertTrue(torch.equal(P.parse_table(text, "CNT", blk, H), ctr[off:off + blk]))
+        P.write_labels(ytr)
+        P.run_block("train", 1, 0, ntot, *args)
+        Wsec = P.parse_table(P.run_block("wreveal", 1, 0, ntot, *args)[0], "WT", 10, H + 1)
+        Wemu = P.plain_readout(ctr, ytr, order, LR, mode="nearest")
+        self.assertLessEqual(int((Wsec - Wemu).abs().max()), 8)
+
+        for off in range(0, nte, 2):                          # test predictions, block by block
+            P.write_block_spikes(te[off:off + 2])
+            text, _, _ = P.run_block("pblock", 2, 0, ntot, *args, flags=("val",))
+            self.assertTrue(torch.equal(P.parse_table(text, "CNT", 2, H), cte[off:off + 2]))
+            pred = P.parse_table(text, "PRED", 1, 2)[0]
+            self.assertTrue(torch.equal(pred, P.predict_raw(Wsec, cte[off:off + 2])))
+
+
 if __name__ == "__main__":
     unittest.main()

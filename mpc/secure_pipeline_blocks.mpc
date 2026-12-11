@@ -1,0 +1,247 @@
+# Secure SNN pipeline after STDP, at full size: the same computation as mpc/secure_pipeline.mpc, split into blocks of images so a
+# whole epoch fits in memory. Everything between the blocks stays SECRET-SHARED in each party's persistence file.
+#
+#   compile: ./compile.py -M -R 64 secure_pipeline_blocks.mpc <mode> <NI> <OFF> <NTOT> <T> <N> <H> <beta> <thr> <B> <lr> <epochs> [val] [rn]
+#     NI     images in this block,  OFF  index of its first image,  NTOT  training images in all
+#     T, N, H, beta, thr   as in mpc/secure_pipeline.mpc;  B, lr  readout batch size and learning rate (squared-error SGD)
+#     epochs      readout epochs. The batches are consecutive: step s uses training images (s mod NTOT/B)*B .. +B-1. The training
+#                 images are already in a random order (the dashboard's split), and the order is computed, not stored: a table of
+#                 NTOT*epochs indices made the compiler's dependency graph explode (several GB of memory, which froze WSL).
+#     val    VALIDATION ONLY: also open the hidden counts of the block
+#     rn     round-to-nearest truncation instead of MP-SPDZ's default probabilistic truncation
+#
+# Persistence layout (share positions, raw fixed point = value * 2^16 for W, theta and the readout; counts are plain integers):
+#   W (N x H) at 0  |  theta (H) at N*H     <- written by the secure STDP chain (mpc/secure_e2e.mpc), or by mode `init` in tests
+#   training counts (NTOT x H) at N*H + H   <- mode `fblock`, block by block
+#   readout weights (C x (H+1)) after them  <- mode `train`
+#
+# Roles: party 0 = data owner (spike trains, training labels), party 1 = model owner (only `init`), party 2 = no input.
+#
+# modes
+#   init     party 1 shares W and theta into the persistence files (tests only). Opens nothing.
+#   fbase    the inputs of one block and the persistence read, nothing else: the reference for the cost of `fblock`
+#   fblock   hidden counts of training images OFF .. OFF+NI-1 (winner-take-all forward pass, no learning), written as shares
+#   train    reads all NTOT training counts, party 0 shares the labels, trains the readout, writes its weights as shares
+#   pblock   hidden counts of test images (block), scores and argmax: OPENS ONLY the predicted class of every image
+#   wreveal  OPENS the readout weights (VALIDATION ONLY: to compare them with the emulation of the same arithmetic)
+#
+# Only compile-time constants decide control flow; there is no `if` or loop on a secret value.
+mode = program.args[1]
+NI, OFF, NTOT, T, N, H = [int(x) for x in program.args[2:8]]
+BETA, THR = float(program.args[8]), float(program.args[9])
+B = int(program.args[10])
+LR = float(program.args[11])
+EPOCHS = int(program.args[12])
+FLAGS = set(program.args[13:])
+VAL = 'val' in FLAGS
+RN = 'rn' in FLAGS
+
+C = 10
+NA = H + 1
+NB = NTOT // B                           # batches per epoch
+S_STEPS = EPOCHS * NB
+sfix.set_precision(16, 31)
+if RN:
+    sfix.round_nearest = True
+SCALE = 2 ** 16
+SHIFT = 24
+KLR = int(round(LR / B * 2 ** SHIFT))
+TRUNC_K = 62
+POS_W, POS_TH = 0, N * H
+POS_CNT = N * H + H
+POS_WT = POS_CNT + NTOT * H
+
+if mode == 'train' and NTOT % B:
+    raise CompilerError('B must divide the number of training images')
+if mode == 'fblock' and OFF + NI > NTOT:
+    raise CompilerError('block outside the training set')
+
+W = sint.Matrix(N, H)
+TH = sint.Array(H)
+
+
+# ---------------------------------------------------------------- the winner-take-all forward pass (as mpc/secure_pipeline.mpc)
+def max_tree(v):
+    cur, n = v, len(v)
+    while n > 1:
+        h = n // 2
+        a, b = cur.get_vector(0, h), cur.get_vector(h, h)
+        keep_a = a > b
+        new = b + keep_a * (a - b)
+        nxt = sfix.Array(h + n % 2)
+        nxt.assign_vector(new, 0)
+        if n % 2:
+            nxt[h] = cur[n - 1]
+        cur, n = nxt, h + n % 2
+    return cur[0]
+
+
+def first_one(bits):
+    n = len(bits)
+    not_p = sint.Array(n)
+    not_p.assign_vector(1 - bits.get_vector())
+    d = 1
+    while d < n:
+        nxt = sint.Array(n)
+        nxt.assign_vector(not_p.get_vector(0, n))
+        nxt.assign_vector(not_p.get_vector(d, n - d) * not_p.get_vector(0, n - d), d)
+        not_p = nxt
+        d *= 2
+    out = sint.Array(n)
+    out.assign_vector(bits.get_vector())
+    out.assign_vector(bits.get_vector(1, n - 1) * not_p.get_vector(0, n - 1), 1)
+    return out
+
+
+def winner_one_hot(margin):
+    m = max_tree(margin)
+    any_fired = m >= 0
+    mv = sfix._new(m.v.expand_to_vector(len(margin)))
+    ge = margin.get_vector() >= mv
+    firsts = sint.Array(len(margin))
+    firsts.assign_vector(ge)
+    firsts = first_one(firsts)
+    oh = sint.Array(len(margin))
+    oh.assign_vector(firsts.get_vector() * any_fired)
+    return oh, any_fired
+
+
+def counts_of(S, n, CNT):
+    thr = sfix.Array(H)
+    thr.assign_vector(THR + sfix._new(TH.get_vector()))
+    u = sfix.Array(H)
+    acc = sint.Array(H)
+
+    @for_range(n)
+    def _(img):
+        u.assign_all(0)
+        acc.assign_all(0)
+
+        @for_range(T)
+        def _(t):
+            cur = sfix._new((S.get_part(img * T + t, 1) * W).get_vector())
+            u_new = BETA * u.get_vector() + cur
+            marg = sfix.Array(H)
+            marg.assign_vector(u_new - thr.get_vector())
+            oh, any_fired = winner_one_hot(marg)
+            acc.assign_vector(acc.get_vector() + oh.get_vector())
+            u.assign_vector(u_new - u_new * any_fired)
+        CNT[img].assign_vector(acc.get_vector())
+
+
+# ---------------------------------------------------------------- the readout (algo mse of mpc/secure_readout.mpc)
+def train_readout(CNT, Y):
+    Wt = sint.Matrix(C, NA)
+    Wt.assign_all(0)
+    Xb = sint.Matrix(B, NA)
+    Xb.assign_all(1)                                           # column H stays 1 (the bias); the counts overwrite 0..H-1
+    Yb = sint.Matrix(C, B)
+
+    @for_range(S_STEPS)
+    def _(s):
+        b = s % NB
+        for k in range(B):
+            i = b * B + k
+            Xb[k].assign_vector(CNT[i].get_vector(), 0)
+            for c in range(C):
+                Yb[c][k] = Y[i][c]
+        Z = Wt.mul_trans(Xb)                                   # C x B, exact
+        E = sint.Matrix(C, B)
+        E.assign_vector(Z.get_vector() - Yb.get_vector() * SCALE)
+        G = E * Xb                                             # C x NA, exact
+        Wt.assign_vector(Wt.get_vector() - (G.get_vector() * KLR).round(TRUNC_K, SHIFT, nearest=RN))
+    return Wt
+
+
+def argmax_one_hot(z, n):
+    keeps, cur, m = [], z, C
+    while m > 1:
+        h = m // 2
+        x, y = cur.get_vector(0, h * n), cur.get_vector(h * n, h * n)
+        keep_x = 1 - (y > x)
+        keeps.append((m, h, keep_x))
+        nxt = sfix.Array((h + m % 2) * n)
+        nxt.assign_vector(y + keep_x * (x - y), 0)
+        if m % 2:
+            nxt.assign_vector(cur.get_vector((m - 1) * n, n), h * n)
+        cur, m = nxt, h + m % 2
+    weights = [sint(1, size=n)]
+    for (m, h, keep_x) in reversed(keeps):
+        new = [None] * m
+        for i in range(h):
+            new[i] = weights[i] * keep_x.get_vector(i * n, n)
+            new[i + h] = weights[i] - new[i]
+        if m % 2:
+            new[m - 1] = weights[h]
+        weights = new
+    return weights
+
+
+def predict(Wt, CNT, n):
+    X = sint.Matrix(n, NA)
+    X.assign_all(1)
+
+    @for_range(n)
+    def _(i):
+        X[i].assign_vector(CNT[i].get_vector(), 0)
+    Z = Wt.mul_trans(X)                                        # C x n
+    z = sfix.Array(C * n)
+    z.assign_vector(sfix._new(Z.get_vector()))
+    w = argmax_one_hot(z, n)
+    pred = w[1] * 1
+    for c in range(2, C):
+        pred = pred + w[c] * c
+    return pred
+
+
+# ---------------------------------------------------------------- output
+def print_table(vec, rows, cols, tag):
+    opened = cint.Array(rows * cols)
+    opened.assign_vector(vec.reveal())
+
+    @for_range(rows)
+    def _(i):
+        print_str(tag + ' %s:', i)
+        for j in range(cols):
+            print_str(' %s', opened[i * cols + j])
+        print_ln('')
+
+
+# ---------------------------------------------------------------- modes
+if mode == 'init':
+    W.input_from(1)
+    TH.input_from(1)
+    W.write_to_file(POS_W)
+    TH.write_to_file(POS_TH)
+elif mode in ('fbase', 'fblock', 'pblock'):
+    S = sint.Matrix(NI * T, N)
+    S.input_from(0)
+    W.read_from_file(POS_W)
+    TH.read_from_file(POS_TH)
+    CNT = sint.Matrix(NI, H)
+    if mode == 'fbase':
+        print_ln('AGG %s', S[0][0].reveal())
+    elif mode == 'fblock':
+        counts_of(S, NI, CNT)
+        CNT.write_to_file(POS_CNT + OFF * H)
+    else:
+        Wt = sint.Matrix(C, NA)
+        Wt.read_from_file(POS_WT)
+        counts_of(S, NI, CNT)
+        print_table(predict(Wt, CNT, NI), 1, NI, 'PRED')
+    if VAL and mode != 'fbase':
+        print_table(CNT.get_vector(), NI, H, 'CNT')
+elif mode == 'train':
+    Y = sint.Matrix(NTOT, C)
+    Y.input_from(0)
+    CNTR = sint.Matrix(NTOT, H)
+    CNTR.read_from_file(POS_CNT)
+    Wt = train_readout(CNTR, Y)
+    Wt.write_to_file(POS_WT)
+elif mode == 'wreveal':
+    Wt = sint.Matrix(C, NA)
+    Wt.read_from_file(POS_WT)
+    print_table(Wt.get_vector(), C, NA, 'WT')
+else:
+    raise CompilerError('unknown mode ' + mode)
+print_ln('PIPEDONE')

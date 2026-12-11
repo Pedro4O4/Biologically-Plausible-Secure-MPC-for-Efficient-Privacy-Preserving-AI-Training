@@ -144,3 +144,70 @@ def init_model(W, theta, T, N, H, beta, thr, B, lr, order):
     """Tests only: party 1 shares W and theta and every party stores its shares in its persistence file."""
     mpc_e2e.write_model(W, theta)
     run("init", 1, 1, T, N, H, beta, thr, B, lr, order)
+
+
+# ================================================================ full size: mpc/secure_pipeline_blocks.mpc
+# The same computation split into blocks of images; between blocks the counts and the readout stay as shares in the persistence files.
+PROGRAM_BLOCKS = mpc_real.ROOT / "mpc" / "secure_pipeline_blocks.mpc"
+BLOCK_MODES = ("init", "fbase", "fblock", "train", "pblock", "wreveal")
+
+
+def sequential_order(ntot, B, epochs):
+    """The readout's batch order of mpc/secure_pipeline_blocks.mpc: consecutive batches, the same ones in every epoch."""
+    nb = ntot // B
+    return [[(s % nb) * B + k for k in range(B)] for s in range(epochs * nb)]
+
+
+def compile_block(mode, ni, off, ntot, T, N, H, beta, thr, B, lr, epochs, flags=()):
+    if mode not in BLOCK_MODES:
+        raise ValueError(f"unknown mode {mode}")
+    for f in flags:
+        if f not in ("val", "rn"):
+            raise ValueError(f"unknown flag {f}")
+    args = [mode, ni, off, ntot, T, N, H, beta, thr, B, lr, epochs, *sorted(flags)]
+    name = "secure_pipeline_blocks-" + "-".join(str(a) for a in args)
+    sch = SPDZ / "Programs" / "Schedules" / f"{name}.sch"
+    if sch.exists() and sch.stat().st_size > 0 and sch.stat().st_mtime >= PROGRAM_BLOCKS.stat().st_mtime:
+        return name
+    code, out = mpc_real.sh(["python3", "compile.py", "-M", "-R", "64", str(PROGRAM_BLOCKS), *[str(a) for a in args]], 7200)
+    if code != 0 or not sch.exists() or sch.stat().st_size == 0:
+        raise RuntimeError("MP-SPDZ compile failed: " + out[-1500:])
+    return name
+
+
+def write_party0(values):
+    """Party 0's input file from a flat sequence of small non-negative integers (bits, one-hot labels)."""
+    mpc_real.ensure_ssl()
+    vals = np.asarray(values, dtype=np.uint8)
+    buf = np.full(2 * max(vals.size, 1), 32, dtype=np.uint8)
+    buf[0::2][: vals.size] = vals + 48
+    buf[-1] = 10
+    pd = SPDZ / "Player-Data"
+    (pd / "Input-P0-0").write_bytes(buf.tobytes())
+    for p in (1, 2):
+        f = pd / f"Input-P{p}-0"
+        if not f.exists():
+            f.write_text("")
+
+
+def write_block_spikes(spike_list):
+    write_party0(_bits(spike_list))
+
+
+def write_labels(labels):
+    write_party0(torch.nn.functional.one_hot(torch.as_tensor(labels), C).to(torch.uint8).reshape(-1).numpy())
+
+
+def run_block(mode, ni, off, ntot, T, N, H, beta, thr, B, lr, epochs, flags=(), batch=None, timeout=7200):
+    """Compile (if needed) and run one block mode on the inputs already written. Returns (text, costs, stats)."""
+    name = compile_block(mode, ni, off, ntot, T, N, H, beta, thr, B, lr, epochs, flags)
+    text, stats = mpc_e2e.run_mpc(name, batch=batch, timeout=timeout)
+    if "PIPEDONE" not in text:
+        raise RuntimeError(f"secure run '{mode}' did not finish: " + text[-800:])
+    return text, mpc_real.parse_costs(text), stats
+
+
+def init_model_blocks(W, theta, T, N, H, beta, thr, B, lr, epochs, ntot):
+    """Tests only: W and theta into the persistence files, in the layout of mpc/secure_pipeline_blocks.mpc."""
+    mpc_e2e.write_model(W, theta)
+    run_block("init", 1, 0, ntot, T, N, H, beta, thr, B, lr, epochs)
