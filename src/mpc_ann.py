@@ -502,6 +502,79 @@ def run_secure_training(w1, w2, x, labels, lr, batch, steps, evals, n_classes=10
             "protocol": "replicated-ring-party.x (3 parties, honest majority, semi-honest), 64-bit ring"}
 
 
+# ------------------------------------------------------------------------------------ several epochs in one secure run
+def run_secure_epochs(w1, w2, x, labels, order, lr, batch, evals, n_classes=10, progress=lambda phase, frac: None):
+    """
+    Train on shares for len(order) // batch SGD steps. x (n, N) and labels (n,) are shared ONCE; `order` is the public list of
+    image indices of all steps (so several epochs cost no extra memory). Opens the final weights (VALIDATION).
+    Cost = mode 'efull' minus 'ebase', so it includes opening the final weights (24 bytes per weight).
+    The caller must hold mpc_real.RUN_LOCK.
+    """
+    import mpc_e2e                                       # its runner kills a run before the machine runs out of memory
+
+    ok, why = mpc_real.available()
+    if not ok:
+        raise RuntimeError(why)
+    B, C = batch, n_classes
+    N, H = w1.shape[0] - 1, w1.shape[1]
+    NIMG, steps = len(x), len(order) // B
+    if len(order) != steps * B or min(order) < 0 or max(order) >= NIMG:
+        raise ValueError("order must hold whole batches of valid image indices")
+    shift = shift_for(lr, B)
+    y1 = torch.nn.functional.one_hot(torch.as_tensor(labels), C)
+    xs_raw, w1_raw, w2_raw = to_raw(x), to_raw(w1), to_raw(w2)
+
+    mpc_real.ensure_ssl()
+    pd = SPDZ / "Player-Data"
+    (pd / "Input-P0-0").write_text(" ".join([_ints(xs_raw), _ints(y1), " ".join(map(str, order))]) + "\n")
+    (pd / "Input-P1-0").write_text(_ints(w1_raw) + " " + _ints(w2_raw) + "\n")
+    (pd / "Input-P2-0").write_text("")
+
+    names = {}
+    for mode in ("efull", "ebase"):
+        progress(f"compiling {mode}", 0.02)
+        name = "secure_ann-" + "-".join(str(a) for a in (mode, B, N, H, C, shift, steps, NIMG))
+        sch = SPDZ / "Programs" / "Schedules" / f"{name}.sch"
+        if not (sch.exists() and sch.stat().st_size > 0 and sch.stat().st_mtime >= PROGRAM.stat().st_mtime):
+            cmd = ["python3", "compile.py", "-M", "-R", "64", str(PROGRAM), mode, *[str(a) for a in (B, N, H, C, shift, steps, NIMG)]]
+            code, out = mpc_real.sh(cmd, 1800)
+            if code != 0 or not sch.exists():
+                raise RuntimeError("MP-SPDZ compile failed: " + out[-600:])
+        names[mode] = name
+
+    progress(f"training {steps} steps on shares (silent until it finishes; about 30 s per 78 steps on this machine)", 0.05)
+    t0 = time.time()
+    text, stats = mpc_e2e.run_mpc(names["efull"], timeout=7200)
+    seconds = time.time() - t0
+    r1, r0 = mpc_real.parse_costs(text), mpc_real.parse_costs(mpc_e2e.run_mpc(names["ebase"])[0])
+    s1, s2 = parse_table(text, "W1", N + 1, H), parse_table(text, "W2", H + 1, C)
+
+    progress("plaintext emulation and float reference on the same order", 0.9)
+    emu = FixedMLP(w1_raw / SCALE, w2_raw / SCALE, B, lr, "prob", "mse", seed=1)
+    idx = torch.tensor(order)
+    xa, yd = augment(xs_raw), y1.double()
+    f1, f2 = w1_raw / SCALE, w2_raw / SCALE
+    for s in range(steps):
+        i = idx[s * B:(s + 1) * B]
+        emu.step(xa[i], yd[i])
+        f1, f2, _, _ = float_reference(f1, f2, xs_raw[i] / SCALE, yd[i], lr, B, 1)
+
+    def accuracy(a1, a2, xe, ye):
+        net = FixedMLP(a1 / SCALE, a2 / SCALE, B, lr, "prob", "mse", seed=3)
+        return float((net.predict(augment(to_raw(xe))) == ye).double().mean())
+
+    acc = {name: {"secure_trained": accuracy(s1, s2, xe, ye), "fixed_emulation_trained": accuracy(emu.W1, emu.W2, xe, ye),
+                  "float_trained": accuracy(f1 * SCALE, f2 * SCALE, xe, ye), "n": len(ye)} for name, (xe, ye) in evals.items()}
+    progress("done", 1.0)
+    result = {"shape": {"batch": B, "steps": steps, "images": NIMG, "samples": steps * B, "n_in": N, "hidden": H, "classes": C, "lr": lr},
+              "measured_cost_of_the_whole_run": {k: r1[k] - r0[k] for k in ("rounds", "global_bytes", "party0_bytes")},
+              "cost_note": "efull minus ebase; includes opening the final weights once; MP-SPDZ default preprocessing batch",
+              "run_seconds_on_this_machine": round(seconds, 1), "peak_rss_mb_sum": stats.get("peak_rss_mb_sum"),
+              "weight_errors": {"w1_vs_float": _err(s1, f1 * SCALE), "w2_vs_float": _err(s2, f2 * SCALE)},
+              "accuracy": acc, "protocol": "replicated-ring-party.x (3 parties, honest majority, semi-honest), 64-bit ring"}
+    return result, (s1 / SCALE, s2 / SCALE)
+
+
 def _model_and_data(hidden, inputs, seed=0):
     from ann_model import ANN
     import data
@@ -514,9 +587,10 @@ def _model_and_data(hidden, inputs, seed=0):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("task", choices=["validate", "train", "sweep"],
+    ap.add_argument("task", choices=["validate", "train", "epochs", "sweep"],
                     help="validate: steps on shares vs plaintext + cost of every operation; "
                          "train: one or more epochs on shares, then the accuracy of the trained model; "
+                         "epochs: the same, but each image is shared once, so many epochs fit in memory (use this for > 1); "
                          "sweep: the cost of one step for several batch sizes")
     ap.add_argument("--hidden", type=int, default=16)
     ap.add_argument("--batch", type=int, default=2)
@@ -546,6 +620,20 @@ def main():
         evals = {"validation": splits["val"], "test": splits["test"]}
         with mpc_real.RUN_LOCK:
             r = run_secure_training(w1, w2, xtr[idx], ytr[idx], a.lr, a.batch, steps, evals, progress=progress)
+        show = tuple(r)
+    elif a.task == "epochs":
+        splits = data.make_splits(cfg)
+        (xtr, ytr) = splits["train"]
+        shuffler = torch.Generator().manual_seed(0)              # the same order as `train` and experiments/secure_ann/study.py
+        order = torch.cat([torch.randperm(len(xtr), generator=shuffler)[:len(xtr) // a.batch * a.batch] for _ in range(a.epochs)]).tolist()
+        with mpc_real.RUN_LOCK:
+            r, (t1, t2) = run_secure_epochs(w1, w2, xtr, ytr, order, a.lr, a.batch,
+                                            {"validation": splits["val"], "test": splits["test"]}, progress=progress)
+        r["shape"]["epochs"] = a.epochs
+        if a.out:
+            from pathlib import Path
+            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"w1": t1, "w2": t2}, Path(a.out).with_suffix(".pt"))     # the opened model, for the dashboard
         show = tuple(r)
     else:
         rows = []

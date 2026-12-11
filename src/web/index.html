@@ -134,6 +134,14 @@ select{background:var(--bg);color:var(--ink);border:1px solid var(--line);border
 .sel{display:flex;gap:5px;flex-wrap:wrap;flex:none;margin:4px 0}
 .tbl td .bar{display:inline-block;vertical-align:middle}
 .kpi{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px;margin:4px 0 6px}
+/* ---- Phases 8-10: secure ANN, full secure SNN, comparison ---- */
+#view-8,#view-9{grid-template-rows:410px 340px;overflow:auto;align-content:start}
+#view-10{grid-template-rows:300px 380px;overflow:auto;align-content:start}
+@media (max-width:1000px){#view-8,#view-9,#view-10{grid-template-rows:none;grid-auto-rows:auto}}
+.cmd{font:11px/1.5 var(--mono);background:var(--screen);border:1px solid var(--line);border-radius:6px;padding:6px 8px;white-space:pre-wrap;word-break:break-all;user-select:all;margin:4px 0}
+.hbar{display:grid;grid-template-columns:100px 1fr 90px;gap:8px;align-items:center;margin:7px 0;font-size:12px}
+.hbar .bar{height:14px}
+.hbar .v{font-family:var(--mono);text-align:right}
 </style>
 </head>
 <body>
@@ -504,6 +512,79 @@ select{background:var(--bg);color:var(--ink);border:1px solid var(--line);border
       <div class="scroll"><table class="tbl" id="ss-est"></table><div class="note" id="ss-est-note"></div></div>
     </section>
   </div>
+
+  <div class="grid" id="view-8" hidden>
+    <section class="panel c4">
+      <h2>Classify one image on shares <small>inference only</small></h2>
+      <div class="scroll">
+        <div class="trainbar"><button id="sxa-run" class="primary" type="button">Run secure ANN on this image</button></div>
+        <div id="sxa-state" class="mono sub2"></div>
+        <div id="sxa-result"></div>
+        <ul class="sl-lines">
+          <li>Three local parties hold shares of the pixels and of the weights. They compute 784 → 100 (ReLU) → 10 and open <b>only the predicted digit</b>.</li>
+          <li>Nothing is trained and no model is changed.</li>
+        </ul>
+      </div>
+    </section>
+    <section class="panel c8">
+      <h2>Training on secret shares <small>measured runs, 64-bit ring, 3 parties</small></h2>
+      <div class="scroll">
+        <table class="tbl" id="sxa-runs"></table>
+        <div class="note">Accuracy is on the 10,000 test images, with the final weights opened for evaluation. To run the 20-epoch training yourself (about 10 minutes, estimate), in a terminal at the project folder:</div>
+        <div class="cmd">MPSPDZ_ROOT=$HOME/spdz-copies/opt-dev .venv/bin/python src/mpc_ann.py epochs --hidden 100 --batch 64 --lr 0.25 --epochs 20 --out results/experiments/secure_ann/train_20epoch_784-100-10_b64.json</div>
+      </div>
+    </section>
+    <section class="panel c12">
+      <h2>Where one training step spends its data <small id="sxa-step-sub"></small></h2>
+      <div class="scroll"><table class="tbl" id="sxa-parts"></table></div>
+    </section>
+  </div>
+
+  <div class="grid" id="view-9" hidden>
+    <section class="panel c4">
+      <h2>Classify one image on shares <small>inference with the securely trained model</small></h2>
+      <div class="scroll">
+        <div class="trainbar"><button id="sxs-run" class="primary" type="button">Run secure SNN on this image</button></div>
+        <div id="sxs-state" class="mono sub2"></div>
+        <div id="sxs-result"></div>
+        <ul class="sl-lines">
+          <li>The model was trained on shares and each party keeps only its own share file. This run loads those shares and opens <b>only the predicted digit</b>.</li>
+          <li>The plaintext answer beside it uses the copy of the model that was opened once for validation.</li>
+        </ul>
+      </div>
+    </section>
+    <section class="panel c8">
+      <h2>The whole training on secret shares <small id="sxs-sub"></small></h2>
+      <div class="scroll"><table class="tbl" id="sxs-stages"></table><div class="note" id="sxs-stage-note"></div></div>
+    </section>
+    <section class="panel c6">
+      <h2>Accuracy <small>10,000 test images</small></h2>
+      <div class="scroll" id="sxs-acc"></div>
+    </section>
+    <section class="panel c6">
+      <h2>Is the secure run the same as plaintext? <small>validation checks</small></h2>
+      <div class="scroll" id="sxs-check"></div>
+    </section>
+  </div>
+
+  <div class="grid" id="view-10" hidden>
+    <section class="panel c12">
+      <h2>The four systems <small>same dataset split, same layer sizes; the secure two use the same protocol</small></h2>
+      <div class="scroll"><table class="tbl" id="sxc-table"></table><div class="note" id="sxc-note"></div></div>
+    </section>
+    <section class="panel c4">
+      <h2>Test accuracy <small>higher is better</small></h2>
+      <div class="scroll" id="sxc-acc"></div>
+    </section>
+    <section class="panel c4">
+      <h2>Data sent to train <small>secure systems, all 3 parties</small></h2>
+      <div class="scroll" id="sxc-train"></div>
+    </section>
+    <section class="panel c4">
+      <h2>Data sent per classified image <small>secure systems, all 3 parties</small></h2>
+      <div class="scroll" id="sxc-infer"></div>
+    </section>
+  </div>
 </div>
 
 <script>
@@ -518,7 +599,9 @@ const PHASES = [
   ["5", "Secret sharing", true],
   ["6", "Secure LIF", true],
   ["7", "Secure learning", true],
-  ["8+", "End to end", false],
+  ["8", "Secure ANN", true],
+  ["9", "Secure SNN", true],
+  ["10", "Comparison", true],
 ];
 let view = 0;
 let ANN = {job: {running: false, epoch: 0, total: 0, history: [], error: null}, result: null}, annTimer = null;
@@ -526,7 +609,7 @@ let ANN = {job: {running: false, epoch: 0, total: 0, history: [], error: null}, 
 function renderChips() {
   $('phases').innerHTML = PHASES.map(([n, name, built]) => {
     if (!built) return `<button class="chip todo" disabled>Phase ${n} · ${name}</button>`;
-    const done = n === '0' || n === '2' || (n === '1' && ANN.result) || (n === '3' && ST.result) || (n === '4' && RD.result) || (n === '5' && MP.ran) || (n === '6' && SL.result) || (n === '7' && SS.result);
+    const done = n === '0' || n === '2' || (n === '1' && ANN.result) || (n === '3' && ST.result) || (n === '4' && RD.result) || (n === '5' && MP.ran) || (n === '6' && SL.result) || (n === '7' && SS.result) || (n === '8' && SX.data && SX.data.ann.runs.length) || (n === '9' && SX.data && SX.data.snn) || (n === '10' && SX.data && SX.data.compare.every(r => r.accuracy !== null));
     return `<button class="chip ${done ? 'done' : ''} ${+n === view ? 'active' : ''}" data-view="${n}">Phase ${n} · ${name}${done ? ' ✓' : ''}</button>`;
   }).join('');
 }
@@ -535,9 +618,10 @@ $('phases').addEventListener('click', e => {
 });
 function setView(v) {
   view = v;
-  [0, 1, 2, 3, 4, 5, 6, 7].forEach(i => $('view-' + i).hidden = i !== v);
-  $('controls-0').hidden = v === 5;
-  $('ctl-spikes').hidden = $('ctl-step').hidden = v === 1;   // the ANN has no spikes and no timesteps
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].forEach(i => $('view-' + i).hidden = i !== v);
+  $('controls-0').hidden = v === 5 || v === 10;
+  $('ctl-spikes').hidden = v === 1 || v === 8;                   // the ANN has no spikes
+  $('ctl-step').hidden = v === 1 || v === 8 || v === 9;          // and no timesteps
   renderChips();
   if (v === 1) { pollAnn(); loadAnnPredict(); }
   if (v === 2) loadLif();
@@ -546,6 +630,7 @@ function setView(v) {
   if (v === 5) mpEnter();
   if (v === 6) slEnter();
   if (v === 7) ssEnter();
+  if (v >= 8) sxPoll();
   requestAnimationFrame(draw);
 }
 
@@ -584,6 +669,7 @@ async function load() {
   if (view === 3) loadStdpRun();
   if (view === 4) loadRdPredict();
   if (view === 1) loadAnnPredict();
+  if (view >= 8) drawSx();
 }
 
 function drawStats() {
@@ -1739,6 +1825,102 @@ function drawSs() { ssRender(); drawSsWin(); drawSsW(); }
 $('ss-run').onclick = ssStart;
 $('ss-sel').addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) { SS.sel = +b.dataset.k; drawSs(); } });
 
+// ---------------- Phases 8-10: secure ANN, full secure SNN, comparison ----------------
+const SX = {data: null, timer: null};
+const sxB = b => b === null || b === undefined ? '—' : b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(2) + ' MB' : (b / 1e3).toFixed(0) + ' KB';
+const sxPct = a => a === null || a === undefined ? '—' : (a * 100).toFixed(2) + ' %';
+const sxN = n => n === null || n === undefined ? '—' : Math.round(n).toLocaleString('en-US');
+
+async function sxPoll() {
+  clearTimeout(SX.timer);
+  try { SX.data = await api('/api/secure/status'); hideErr(); } catch (e) { if (view >= 8) showErr(e); return; }
+  renderChips();
+  if (view >= 8) drawSx();
+  if (SX.data.job.running) SX.timer = setTimeout(sxPoll, 700);
+}
+
+async function sxDemo(which) {
+  try {
+    const r = await api('/api/secure/demo', {which, index: +$('index').value, resample});
+    hideErr();
+    if (!r.started) showErr('Another MP-SPDZ job is running. Wait for it to finish.');
+  } catch (e) { showErr(e); return; }
+  sxPoll();
+}
+
+function sxDemoBox(which, prefix, ready, notReady) {
+  const d = SX.data, job = d.job, mine = job.which === which, r = d.demo[which];
+  $(prefix + '-run').disabled = job.running || !d.available || !ready;
+  $(prefix + '-state').innerHTML = !d.available ? `<span class="err">${escHtml(d.reason)}</span>` : !ready ? `<span class="err">${notReady}</span>`
+    : job.running ? (mine ? escHtml(job.phase) : 'another secure run is in progress') : mine && job.error ? `<span class="err">${escHtml(job.error)}</span>` : '';
+  if (!r) { $(prefix + '-result').innerHTML = ''; return; }
+  const ok = r.pred === r.plain_pred;
+  $(prefix + '-result').innerHTML = `<div class="big">${r.pred}</div><div class="sub2">predicted on shares for test image #${r.index} (true digit <b class="${r.pred === r.label ? 'good' : 'bad'}">${r.label}</b>)</div>` +
+    `<div class="stats"><div class="stat"><b class="${ok ? 'good' : 'bad'}">${r.plain_pred}</b><span>plaintext answer, same model</span></div>` +
+    `<div class="stat"><b>${sxB(r.bytes)}</b><span>data sent by the 3 parties</span></div>` +
+    `<div class="stat"><b>${sxN(r.rounds)}</b><span>rounds</span></div><div class="stat"><b>${r.seconds} s</b><span>on this machine, no network</span></div></div>` +
+    (r.source ? `<div class="note">Weights: ${escHtml(r.source)}.</div>` : '') +
+    (r.index !== +$('index').value ? `<div class="note">Press Run to classify image #${+$('index').value}.</div>` : '');
+}
+
+function sxBars(id, rows, fmt, max, empty) {
+  $(id).innerHTML = rows.length ? rows.map(([name, v]) => `<div class="hbar"><span>${name}</span><div><div class="bar" style="width:${Math.max(1, v / max * 100)}%"></div></div><span class="v">${fmt(v)}</span></div>`).join('') : `<div class="sub2">${empty}</div>`;
+}
+
+function drawSx() {
+  const d = SX.data;
+  if (!d) return;
+  if (view === 8) {
+    const a = d.ann;
+    sxDemoBox('ann', 'sxa', true, '');
+    $('sxa-runs').innerHTML = '<tr><th>epochs</th><th class="n">SGD steps</th><th class="n">test accuracy</th><th class="n">float, same steps</th><th class="n">data sent</th><th class="n">rounds</th></tr>' +
+      (a.runs.map(r => `<tr><td>${r.epochs}</td><td class="n">${sxN(r.steps)}</td><td class="n">${sxPct(r.accuracy)}</td><td class="n">${sxPct(r.float)}</td><td class="n">${sxB(r.bytes)}</td><td class="n">${sxN(r.rounds)}</td></tr>`).join('') || '<tr><td colspan="6" class="sub2">no saved run</td></tr>') +
+      (a.runs.some(r => r.epochs === 20) ? '' : '<tr><td colspan="6" class="sub2">20 epochs on shares: not run yet (command below)</td></tr>');
+    const s = a.step, mx = s ? Math.max(...s.parts.map(p => p.bytes), 1) : 1;
+    $('sxa-step-sub').textContent = s ? `batch of ${s.batch}: ${sxB(s.train.global_bytes)}, ${sxN(s.train.rounds)} rounds` : '';
+    $('sxa-parts').innerHTML = s ? '<tr><th>operation</th><th>how it is done on shares</th><th class="n">rounds</th><th class="n">data</th><th></th></tr>' +
+      s.parts.map(p => `<tr><td>${escHtml(p.name)}</td><td class="sub2">${escHtml(p.how)}</td><td class="n">${sxN(p.rounds)}</td><td class="n">${sxB(p.bytes)}</td><td style="width:120px"><div class="bar" style="width:${p.bytes / mx * 100}%"></div></td></tr>`).join('') : '<tr><td class="sub2">no saved measurement</td></tr>';
+  }
+  if (view === 9) {
+    const s = d.snn;
+    sxDemoBox('snn', 'sxs', d.snn_demo_ready, 'The secret shares of the trained model are not on this machine (see docs/reports/secure_pipeline.md).');
+    if (!s) { ['sxs-stages', 'sxs-acc', 'sxs-check'].forEach(i => $(i).innerHTML = '<span class="sub2">no saved run</span>'); return; }
+    $('sxs-sub').textContent = `${sxN(s.ntr)} training images, ${s.setup.T} timesteps`;
+    const mx = Math.max(...s.stages.map(x => x.bytes), 1);
+    $('sxs-stages').innerHTML = '<tr><th>stage</th><th class="n">data sent</th><th class="n">rounds</th><th></th></tr>' +
+      s.stages.map(x => `<tr><td>${x.name}</td><td class="n">${sxB(x.bytes)}</td><td class="n">${sxN(x.rounds)}</td><td style="width:160px"><div class="bar" style="width:${x.bytes / mx * 100}%"></div></td></tr>`).join('') +
+      `<tr class="sum"><td>whole training</td><td class="n">${sxB(s.train_bytes)}</td><td class="n">${sxN(s.train_rounds)}</td><td></td></tr>` +
+      `<tr><td>classify one test image</td><td class="n">${sxB(s.infer_per_image)}</td><td class="n sub2">${sxN(s.infer_rounds)} for all ${sxN(s.nte)}</td><td></td></tr>`;
+    $('sxs-stage-note').textContent = "Rounds use MP-SPDZ's default preprocessing batch, which raises them; the amount of data is the steadier measure.";
+    const acc = s.accuracy;
+    sxBars('sxs-acc', [['secure', acc.secure_pipeline], ['plaintext, same model', acc.plaintext_same_model_same_readout], ['plaintext STDP', acc.plaintext_stdp_model_same_readout]], sxPct, 1, '');
+    const v = s.validation;
+    $('sxs-check').innerHTML = '<div class="kpi">' + [
+      [v.predictions_secure_vs_plaintext_differ + ' / ' + sxN(s.nte), 'test predictions that differ'],
+      [v.counts_train_block0_entries_differ, 'spike counts that differ (first training block)'],
+      [v.counts_test_block0_entries_differ, 'spike counts that differ (first test block)'],
+      [v.readout_max_lsb_vs_emulation, 'largest readout weight error, in fixed-point steps'],
+    ].map(([a, b]) => `<div class="stat"><b>${a}</b><span>${b}</span></div>`).join('') + '</div><div class="note">The reference is the opened STDP model of the same secure run, evaluated in plaintext.</div>';
+  }
+  if (view === 10) {
+    const rows = d.compare;
+    $('sxc-table').innerHTML = '<tr><th>system</th><th class="n">test accuracy</th><th class="n">macro-F1</th><th class="n">data to train</th><th class="n">rounds to train</th><th class="n">data per image</th><th>how it was trained</th></tr>' +
+      rows.map(r => `<tr><td>${r.name}</td><td class="n">${sxPct(r.accuracy)}${r.std !== null ? ' ± ' + (r.std * 100).toFixed(2) : ''}</td><td class="n">${sxPct(r.f1)}</td><td class="n">${r.secure ? sxB(r.train_bytes) : 'none'}</td><td class="n">${r.secure ? sxN(r.train_rounds) : 'none'}</td><td class="n">${r.secure ? sxB(r.infer_bytes) : 'none'}</td><td class="sub2">${r.note || 'no saved run'}</td></tr>`).join('');
+    $('sxc-note').textContent = "— means not measured. ± is the standard deviation over seeds; the secure systems have a single run. Protocol: 3-party replicated secret sharing, semi-honest, a candidate pending supervisor approval. Costs are data and rounds, not time: all parties ran on one machine.";
+    const runs = d.ann.runs, first = runs.find(r => r.epochs === 1), last = runs.find(r => r.epochs === 20);
+    if (last) $('sxc-note').textContent += ` The secure ANN trains with SGD and squared error, the plaintext ANN with Adam and cross-entropy: float SGD on the same batches gives ${sxPct(last.float)}, so the gap between the two ANN rows comes from the recipe, not from the secrecy.` +
+      (first ? ` After 1 epoch (as many passes as the SNN's STDP) the secure ANN had ${sxPct(first.accuracy)} for ${sxB(first.bytes)}.` : '');
+    const sec = rows.filter(r => r.secure);
+    sxBars('sxc-acc', rows.filter(r => r.accuracy !== null).map(r => [r.name, r.accuracy]), sxPct, 1, 'no saved runs');
+    for (const [id, key] of [['sxc-train', 'train_bytes'], ['sxc-infer', 'infer_bytes']]) {
+      const have = sec.filter(r => r[key] !== null);
+      sxBars(id, have.map(r => [r.name, r[key]]), sxB, Math.max(...have.map(r => r[key]), 1), 'no saved runs');
+    }
+  }
+}
+$('sxa-run').onclick = () => sxDemo('ann');
+$('sxs-run').onclick = () => sxDemo('snn');
+
 function draw() {
   if (view === 1) { drawAnn(); return; }
   if (view === 2) { drawLif(); return; }
@@ -1747,6 +1929,7 @@ function draw() {
   if (view === 5) { drawMpc(); return; }
   if (view === 6) { drawSl(); return; }
   if (view === 7) { drawSs(); return; }
+  if (view >= 8) { drawSx(); return; }
   if (!D) return;
   $('step').value = step; $('step-o').textContent = step;
   sizeScreens(); drawImages(); drawNetwork(); drawRaster(); drawBars();
@@ -1772,7 +1955,7 @@ window.addEventListener('resize', redraw);
   const info = await api('/api/info');
   CFG = info.config; renderConfig(info);
   $('index').max = info.num_images - 1;
-  renderChips(); pollAnn(); pollStdp(); pollReadout();
+  renderChips(); pollAnn(); pollStdp(); pollReadout(); sxPoll();
   await load();
 })().catch(e => { document.body.insertAdjacentHTML('beforeend', `<pre style="color:#f0607a;padding:20px">${e.message}</pre>`); });
 </script>

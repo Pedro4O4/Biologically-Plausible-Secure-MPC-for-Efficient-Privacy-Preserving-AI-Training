@@ -1,8 +1,9 @@
 """
 Local dashboard for the thesis project. It only shows what has been built so far
 (Phase 0 = config + rate encoding, Phase 1 = plaintext ANN baseline,
-Phase 2 = LIF hidden layer, Phase 3 = STDP learning, Phase 4 = readout + full SNN pipeline) and grows one
-phase at a time.
+Phase 2 = LIF hidden layer, Phase 3 = STDP learning, Phase 4 = readout + full SNN pipeline,
+Phases 5-7 = secret sharing, secure LIF and secure STDP, Phase 8 = secure ANN, Phase 9 = full secure SNN,
+Phase 10 = the four systems compared) and grew one phase at a time.
 
 Run:   .venv/bin/python src/app_server.py      then open http://127.0.0.1:8000
 The page asks this server for real values computed by the project's own code
@@ -22,6 +23,7 @@ import torch
 
 from ann_model import ANN, train_ann
 from config_loader import load_config
+import dashboard_secure
 from data import load_mnist, make_splits
 from encoding import rate_encode
 from lif_model import LIFLayer
@@ -442,6 +444,20 @@ def sstdp_status():
     return {"available": ok, "reason": why, "job": dict(SSTDP_JOB), "result": SSTDP_RESULT, "trained": STDP_RESULT is not None}
 
 
+def secure_demo(which, index, resample):
+    """Phases 8-9: classify one test image on secret shares (inference only)."""
+    if which == "ann":
+        index = max(0, min(int(index), len(IMAGES) - 1))
+        pt = dashboard_secure.ANN_20.with_suffix(".pt")
+        if not pt.exists():
+            _ann_model()                                      # fail early if Phase 1 has not been trained
+        return dashboard_secure.start("ann", (index, IMAGES[index], int(LABELS[index]), _ann_model))
+    if which == "snn":
+        index, spikes = _encode(index, resample)
+        return dashboard_secure.start("snn", (index, spikes, int(LABELS[index]), CONFIG))
+    raise ValueError("unknown model")
+
+
 def info():
     return {
         "config": CONFIG,
@@ -542,6 +558,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(slif_status())
         if path == "/api/sstdp/status":
             return self._json(sstdp_status())
+        if path == "/api/secure/status":
+            return self._json(dashboard_secure.status())
         if path == "/api/mpc/real/status":
             return self._json(mpc_real.status())
         name = "index.html" if path == "/" else path.lstrip("/")
@@ -580,6 +598,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/mpc/snn":
                 return self._json(mpc_sim.snn_preview(CONFIG["simulation"]["num_steps"], CONFIG["architecture"]["num_hidden"],
                                                       CONFIG["architecture"]["num_inputs"], int(body.get("bits", 64))))
+            if self.path == "/api/secure/demo":
+                return self._json({"started": secure_demo(body.get("which"), body.get("index", 0), body.get("resample", 0))})
             if self.path == "/api/sstdp/start":
                 return self._json({"started": sstdp_start(body.get("index", 0), body.get("resample", 0))})
             if self.path == "/api/slif/start":

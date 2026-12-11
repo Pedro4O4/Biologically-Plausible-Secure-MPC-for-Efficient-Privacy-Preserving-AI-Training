@@ -20,6 +20,7 @@ on shares; the weights stay secret-shared between steps.
 | Cost per sample, batch 64 / batch 1 | 1.96 MB / 96.1 MB (the weight update is paid once per step, whatever the batch) | `sweep_batch_784-100-10.json` |
 | **One epoch trained on shares** (78 steps, 4,992 images) | **9,790,719,200 bytes (9.79 GB), 73,854 rounds**, 30 s of compute for the three parties on this machine | `train_1epoch_784-100-10_b64.json` |
 | Accuracy of that secure epoch (10,000 test images, opened weights) | secure 88.91 %, fixed-point emulation 88.87 %, float64 88.75 % | same |
+| **20 epochs trained on shares** (1,560 steps, one run) | **secure 94.61 %**, fixed-point emulation 94.63 %, float64 94.63 %; **195,811,409,000 bytes (195.8 GB), 1,477,043 rounds**, 576 s on this machine | `train_20epoch_784-100-10_b64.json` |
 | Accuracy after 20 epochs (plaintext emulation of the secure program, 3 seeds) | 94.88 +- 0.22 % (float SGD with the same loss: 94.84 +- 0.18 %; Adam + cross-entropy baseline of the repository recipe: 92.98 %) | `accuracy.json` |
 | Inference, batch 64 | 23,560,720 bytes, 156 rounds (368 KB per sample), opens only the predicted class of each sample | `full_784-100-10_b64.json` |
 | Loss choice | squared error on linear outputs: costs nothing extra, no accuracy loss. The real softmax would add 27.7 MB and 6,728 rounds per batch-64 step; ReLU-normalised softmax is unstable (section 4) | `accuracy.json`, `full_784-100-10_b64.json` |
@@ -211,7 +212,7 @@ pixels against random pixels, different weights) passes. As for the SNN, sparsit
 | One epoch, 78 steps, 4,992 images, batch 64 | **9,790,719,200** | **73,854** | **measured** (`run` minus `base` with 78 steps) |
 | 78 steps by multiplication (78 x 125,660,820) | 9,801,544,000 | 73,944 | derived, differs from the measurement by 0.11 % |
 | 5,000 images by extrapolation (78.125 steps) | 9,817,251,562 | 74,062 | **estimate** (`epoch_estimate`) |
-| 20 epochs | about 196 GB | about 1.5 million | **estimate** (20 x the measured epoch); not run |
+| 20 epochs, 1,560 steps | 195,811,409,000 | 1,477,043 | **measured** (mode `efull` minus `ebase`, includes opening the final weights once) |
 
 ### 6.4 Inference (measured, batch 64)
 
@@ -278,8 +279,10 @@ network metadata. The probabilistic truncation leak (L7) applies to every number
 1. **The weight update dominates**: 74 % of a step is the truncation of 79,510 gradients. Ideas for Stage 5, **none measured here**:
    a smaller truncation width than 47 bits, deferring or merging truncations, a protocol with cheaper truncation. Switching on
    `program.use_trunc_pr` is not a fix for the leak (docs/threat-model.md, note on L7).
-2. **Only one epoch was trained on shares.** The 20-epoch accuracy comes from the emulation, which agrees with the secure run within 0.1
-   points after one epoch. A 5-epoch secure run was started and lost when this machine's `/tmp` was cleared; it was not repeated.
+2. **The 20-epoch secure training is one run** (one seed, batch order of seed 0): 94.61 % on shares against 94.63 % for the emulation and
+   float64 on the same batches. It needs the `epochs` task, which shares each image once (`train` shares a copy per epoch and runs
+   out of memory):
+   `python src/mpc_ann.py epochs --hidden 100 --batch 64 --lr 0.25 --epochs 20 --out results/experiments/secure_ann/train_20epoch_784-100-10_b64.json`
 3. **Round counts** are not online depth (section 6.5); the time on a network is not estimated (that is the job of the time model).
 4. **Accuracy study limits**: three seeds, one split, learning-rate grid with the best value at the edge for three variants, batch
    fixed at 64, `lr / B` restricted to powers of two.
@@ -295,4 +298,3 @@ network metadata. The probabilistic truncation leak (L7) applies to every number
 2. **Which plaintext ANN is "the baseline"**: Adam + cross-entropy (92.98 %) or the like-for-like SGD + squared error (94.88 %). I suggest reporting both and comparing the secure ANN with the second.
 3. **Batch size for the headline comparison** (1.96 MB per sample at 64, 96.1 MB at 1), and whether the SNN should be compared at its own natural batch of 1.
 4. **Who receives the predictions** of `infer` and whether the trained model may ever be opened (L8).
-5. Whether to spend about 10 minutes of compute (20 x 31 s here, estimate) on a measured 20-epoch secure training, so that the final table has a measured accuracy instead of an emulated one.

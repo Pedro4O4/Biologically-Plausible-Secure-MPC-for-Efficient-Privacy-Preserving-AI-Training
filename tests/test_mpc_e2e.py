@@ -49,7 +49,8 @@ class TestPlaintextHelpers(unittest.TestCase):
         self.assertEqual(labels, [int(y[i]) for i in ref_order])
         for k in (0, 4):
             torch.manual_seed(3 * 100003 + k)                       # app_server._stdp_run / pipeline.stdp_train
-            self.assertTrue(torch.equal(get(k, k + 1)[0], rate_encode(X[ref_order[k]], T)))
+            reference = rate_encode(X[ref_order[k]], T)             # first: `get` below re-seeds and draws too
+            self.assertTrue(torch.equal(get(k, k + 1)[0], reference))
         self.assertEqual(len(get(2, 5)), 3)
 
     def test_hidden_counts_equal_the_pipelines_features(self):

@@ -35,7 +35,12 @@ from Compiler import ml
 
 mode = program.args[1]
 B, N, H, C, SHIFT, STEPS = [int(x) for x in program.args[2:8]]
-RN = len(program.args) > 8 and program.args[8] == 'rn'
+# epoch modes: 'efull' / 'ebase' take one more argument, NIMG. Party 0 shares each image ONCE (not once per epoch), followed
+# by the PUBLIC order of the STEPS * B samples. The order is read while the program runs: a compile-time table of that size
+# makes the compiler need several GB of memory.
+EPOCH_MODE = mode in ('efull', 'ebase')
+NIMG = int(program.args[8]) if EPOCH_MODE else STEPS * B
+RN = not EPOCH_MODE and len(program.args) > 8 and program.args[8] == 'rn'
 
 sfix.set_precision(16, 31)
 SCALE = 2 ** 16
@@ -53,26 +58,37 @@ def trunc(vec, m):
 
 
 # ---------------------------------------------------------------- inputs
-X_ALL = sint.Matrix(STEPS * B, N)
+X_ALL = sint.Matrix(NIMG, N)
 X_ALL.input_from(0)
-Y_ALL = sint.Matrix(STEPS * B, C)             # one-hot bits
+Y_ALL = sint.Matrix(NIMG, C)                  # one-hot bits
 Y_ALL.input_from(0)
+if EPOCH_MODE:
+    ORDER_S = sint.Array(STEPS * B)
+    ORDER_S.input_from(0)
+    ORDER = regint.Array(STEPS * B)           # public: which image is sample k of the whole run
+    opened = cint.Array(STEPS * B)
+    opened.assign_vector(ORDER_S.get_vector().reveal())
+
+    @for_range(STEPS * B)
+    def _(k):
+        ORDER[k] = regint(opened[k])
 W1 = sint.Matrix(NA, H)
 W1.input_from(1)
 W2 = sint.Matrix(HA_N, C)
 W2.input_from(1)
-Z1_0 = sint.Matrix(B, H)
-Z1_0.input_from(1)
-M_0 = sint.Matrix(B, H)
-M_0.input_from(1)
-HA_0 = sint.Matrix(B, HA_N)
-HA_0.input_from(1)
-Z2_0 = sint.Matrix(B, C)
-Z2_0.input_from(1)
-D2_0 = sint.Matrix(B, C)
-D2_0.input_from(1)
-D1_0 = sint.Matrix(B, H)
-D1_0.input_from(1)
+if not EPOCH_MODE:                            # helper values of the one-operation benchmarks
+    Z1_0 = sint.Matrix(B, H)
+    Z1_0.input_from(1)
+    M_0 = sint.Matrix(B, H)
+    M_0.input_from(1)
+    HA_0 = sint.Matrix(B, HA_N)
+    HA_0.input_from(1)
+    Z2_0 = sint.Matrix(B, C)
+    Z2_0.input_from(1)
+    D2_0 = sint.Matrix(B, C)
+    D2_0.input_from(1)
+    D1_0 = sint.Matrix(B, H)
+    D1_0.input_from(1)
 
 # the working matrices of one step
 X = sint.Matrix(B, NA)                        # images with the constant 1 appended
@@ -83,16 +99,17 @@ HA = sint.Matrix(B, HA_N)
 Z2 = sint.Matrix(B, C)
 D2 = sint.Matrix(B, C)
 D1 = sint.Matrix(B, H)
-Z2_LOG = sint.Matrix(STEPS * B, C)
+Z2_LOG = sint.Matrix(1 if EPOCH_MODE else STEPS * B, C)
 Z1_LOG = sint.Matrix(B, H)
 
 
 # ---------------------------------------------------------------- building blocks
 def load_batch(step):
     for b in range(B):
-        X[b].assign_vector(X_ALL[step * B + b].get_vector(), 0)
+        i = ORDER[step * B + b] if EPOCH_MODE else step * B + b
+        X[b].assign_vector(X_ALL[i].get_vector(), 0)
         X[b][N] = SCALE
-        Y[b].assign_vector(Y_ALL[step * B + b].get_vector())
+        Y[b].assign_vector(Y_ALL[i].get_vector())
 
 
 def set_ones(Mat):
@@ -204,6 +221,12 @@ if mode == 'full':
     dump('Z2', Z2_LOG)
     dump('W1', W1)
     dump('W2', W2)
+elif mode == 'efull':                                             # whole epochs: OPENS only the final weights
+    run_steps(False)
+    dump('W1', W1)
+    dump('W2', W2)
+elif mode == 'ebase':                                             # the same inputs, no training: the reference for the cost
+    print_ln('RESULT %s', sint(0).reveal())
 elif mode == 'run':
     run_steps(False)
     final = sint.Array(1)

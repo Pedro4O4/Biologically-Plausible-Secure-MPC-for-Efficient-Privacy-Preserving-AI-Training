@@ -11,9 +11,10 @@ are processes on one machine: **bytes are meaningful, wall-clock time is not a n
 ## 1. Result
 
 The secure SNN reaches **81.72 %** accuracy (macro-F1 81.38 %) on the 10,000 MNIST test images. The model was never opened between
-the STDP training and the predictions. Training it took about **718 GB** of communication; the secure ANN needs 9.79 GB for one
-epoch and reaches 88.91 %. For this protocol and this model, **the secure SNN is both less accurate and about 73 times more expensive
-to train than the secure ANN**.
+the STDP training and the predictions. Training it took about **719 GB** of communication. The secure ANN needs 9.79 GB for one
+epoch (88.91 %) and 195.8 GB for 20 epochs (94.61 %), both trained on shares. For this protocol and this model, **the secure SNN is
+less accurate and more expensive to train than the secure ANN: about 73 times the data of the one-epoch ANN (7 points less
+accurate), and about 3.7 times the data of the 20-epoch ANN (13 points less accurate)**.
 
 ## 2. Pipeline
 
@@ -77,16 +78,18 @@ The STDP cost does not depend on the images: all 10 blocks sent the same 64,588,
 
 ## 6. Comparison with the secure ANN
 
-| | Secure ANN (`docs/reports/secure_ann.md`) | Secure SNN (this report) |
-|---|---:|---:|
-| Training | 1 epoch, 4,992 images | STDP 1 epoch on 5,000 images + readout 5 epochs |
-| Training bytes | 9.79 GB | about 719 GB (about 73x) |
-| Test accuracy | 88.91 % | 81.72 % |
-| Inference per image | 0.37 MB (batch 64) | 14.4 MB (about 39x) |
+| | Secure ANN, 1 epoch | Secure ANN, 20 epochs | Secure SNN (this report) |
+|---|---:|---:|---:|
+| Training | 4,992 images per epoch | 4,992 images per epoch | STDP 1 epoch on 5,000 images + readout 5 epochs |
+| Training bytes | 9.79 GB | 195.8 GB | about 719 GB (about 73x / 3.7x) |
+| Test accuracy | 88.91 % | 94.61 % | 81.72 % |
+| Inference per image | 0.37 MB (batch 64) | 0.37 MB (batch 64) | 14.4 MB (about 39x) |
 
-Read with these limits: the two use different learning rules and recipes (ANN: SGD with squared error); the ANN was not given more
-epochs on shares (20 epochs reach 94.88 % in a plaintext emulation only); rounds are not compared because the preprocessing batch
-inflates them; the SNN inference is not batched (see 8).
+The one-epoch column matches the number of passes over the data that STDP makes; the 20-epoch column is the accuracy the ANN
+actually reaches. Quote both. The ANN numbers are in `docs/reports/secure_ann.md`; each is one run.
+
+Read with these limits: the two use different learning rules and recipes (ANN: SGD with squared error); rounds are not compared
+because the preprocessing batch inflates them; the SNN inference is not batched (see 8).
 
 ## 7. An implementation problem and its fix
 

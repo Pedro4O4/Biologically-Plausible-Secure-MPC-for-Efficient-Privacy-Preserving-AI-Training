@@ -227,6 +227,7 @@ The loss is squared error on the linear outputs, because the real softmax costs 
 | Secure vs plaintext after 2 SGD steps | logits within 8 fixed-point steps; all 128 predicted classes equal |
 | One training step | 125.7 MB (74 % is the truncation of the weight update) |
 | One epoch on shares (78 steps, 4,992 images) | 9.79 GB, test accuracy 88.91 % (emulation 88.87 %) |
+| 20 epochs on shares (1,560 steps, one run) | 195.8 GB, test accuracy 94.61 % (emulation 94.63 %) |
 | 20 epochs (plaintext emulation of the secure program, 3 seeds) | 94.88 ± 0.22 % (the repository's Adam recipe: 92.98 %) |
 | Inference | about 368 KB per image |
 
@@ -295,8 +296,11 @@ Open <http://127.0.0.1:8000>. The dashboard grows one phase at a time; each tab 
 | Phase 5 · Secret sharing | Step through add / multiply / compare under 3-party replicated secret sharing with real numbers (what each party holds, computes and sends); see what one party can see; run the same operations in real MP-SPDZ and compare rounds and bytes |
 | Phase 6 · Secure LIF | Run the Phase 2 hidden layer on secret shares (3 local MP-SPDZ parties): plaintext vs secure spikes and membrane side by side, the six steps of one neuron's timestep, measured cost per operation, precision, and the gap to the Phase 5 estimates |
 | Phase 7 · Secure learning | Run one STDP training image on secret shares (winner-take-all with a secret winner, the weight update, the rescaling) on a copy of your trained layer: plaintext vs secure winners and learned weights, cost of every operation, two measured savings, the truncation trade-off |
+| Phase 8 · Secure ANN | The measured training runs on shares (accuracy, data, rounds, cost per operation) and one test image classified on shares (opens only the digit) |
+| Phase 9 · Secure SNN | The full secure training stage by stage, its checks against plaintext, and one test image classified with the securely trained model's secret shares |
+| Phase 10 · Comparison | Plaintext ANN, plaintext SNN, secure ANN and secure SNN side by side; every number is read from a result file |
 
-**Training never starts on its own**; it only runs when you press the Train button. Phase 5's "Run in real MP-SPDZ" button needs MP-SPDZ built (`replicated-ring-party.x`); the dashboard tells you if something is missing. It starts 3 local parties and no training. A different port can be
+**Training never starts on its own**; it only runs when you press the Train button. Phases 8-10 never train: they read `results/experiments/` (not in git, so a fresh clone shows them empty). Phase 5's "Run in real MP-SPDZ" button needs MP-SPDZ built (`replicated-ring-party.x`); the dashboard tells you if something is missing. It starts 3 local parties and no training. A different port can be
 passed as the first argument: `python src/app_server.py 8001`. Trained models and metrics are saved in
 `results/` and reloaded on the next start (that folder is git-ignored).
 
