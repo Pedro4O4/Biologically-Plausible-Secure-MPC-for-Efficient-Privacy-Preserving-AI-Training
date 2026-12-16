@@ -6,18 +6,15 @@
 ![PyTorch](https://img.shields.io/badge/PyTorch-CPU-ee4c2c?logo=pytorch&logoColor=white)
 ![MP-SPDZ](https://img.shields.io/badge/MPC-MP--SPDZ-5b5ea6)
 ![Stage](https://img.shields.io/badge/stage%201%20(plaintext)-complete-2ea44f)
-![MPC](https://img.shields.io/badge/MPC-secure%20STDP%20image-lightgrey)
+![MPC](https://img.shields.io/badge/MPC-secure%20training%20measured-2ea44f)
 
-B.Sc. thesis project, **Topic II**. This repository holds the full experimental code, from a plaintext
-reference implementation (done) towards a secure MPC prototype (next).
+B.Sc. thesis project, **Topic II**. This repository holds the full experimental code: a plaintext
+reference implementation and an MPC prototype that trains both models on secret shares.
 
-> **Status.** Stage 1 (plaintext validation) is complete and reproducible. The MPC work has started: the three building
-> blocks (add, multiply, compare) are explained and measured (dashboard Phase 5); the Phase 2 LIF layer's forward pass runs
-> on secret shares in MP-SPDZ (Phase 6); and one whole STDP training image, including a secret winner-take-all, runs on
-> shares and follows the plaintext trainer (Phase 7, see [Secure STDP image](#secure-stdp-image-phase-7)). **Training a
-> network under MPC is not done**: only single images were checked, from a given state, and the cost per image is far too
-> high for a full epoch yet. Nothing here makes a security claim about the final system. The remaining stages are in the
-> [roadmap](#roadmap).
+> **Status.** All four systems have been run and measured on MNIST: plaintext ANN, plaintext SNN, secure ANN and secure SNN
+> (STDP, spike counts, readout training and test predictions on secret shares). The main numbers are in
+> [Results: the four systems](#results-the-four-systems). The protocol is still a candidate (3 parties, honest majority,
+> semi-honest), all times are from one machine, and no security claim is made beyond that protocol.
 
 ---
 
@@ -112,7 +109,7 @@ How to read this:
 
 > **Caution.** These are *plaintext* operation counts. They are **not** an MPC cost. Under MPC the
 > event-driven count is not directly usable, because skipping work for silent inputs reveals which inputs
-> were silent. Whether sparsity helps securely is exactly what Stages 3-6 will measure.
+> were silent. Whether sparsity helps securely is measured in the secure sections below.
 
 ## Secure LIF forward pass (Phase 6)
 
@@ -149,8 +146,7 @@ What this shows, and what it does not:
   decision matters.
 - The validation run opens every spike and membrane value to compare with plaintext. A real deployment would never open
   them; the cost numbers come from separate runs that do not.
-- This is the forward pass only. Winner-take-all (an argmax) and the STDP update with a secret winner are still to be built, and
-  the Phase 5 estimates say they will dominate.
+- This is the forward pass only. Winner-take-all (an argmax) and the STDP update with a secret winner are in Phase 7, below.
 
 ## Secure STDP image (Phase 7)
 
@@ -227,9 +223,8 @@ The loss is squared error on the linear outputs, because the real softmax costs 
 | Secure vs plaintext after 2 SGD steps | logits within 8 fixed-point steps; all 128 predicted classes equal |
 | One training step | 125.7 MB (74 % is the truncation of the weight update) |
 | One epoch on shares (78 steps, 4,992 images) | 9.79 GB, test accuracy 88.80 % (3 runs: 88.72 to 88.87 %; the random truncation changes it slightly) |
-| 20 epochs on shares (1,560 steps, one run) | 195.8 GB, test accuracy 94.65 % (emulation 94.63 %); classifying the 10,000 test images on shares: 368 KB per image |
+| 20 epochs on shares (1,560 steps) | 195.8 GB, test accuracy 94.65 % (emulation 94.63 %); classifying the 10,000 test images on shares: 368 KB per image |
 | 20 epochs (plaintext emulation of the secure program, 3 seeds) | 94.88 ± 0.22 % (the repository's Adam recipe: 92.98 %) |
-| Inference | about 368 KB per image |
 
 ## Secure readout (Stage 4, second part)
 
@@ -248,19 +243,32 @@ layer, 16-bit fixed point emulated). **Squared error is the cheapest, so it is t
 
 Adam would add at least 75 MB per step (secure square roots and divisions), about 47 times a whole squared-error step.
 
-## What the secure numbers say so far
+## Results: the four systems
 
-| Per training image | Data sent (all 3 parties) |
-|---|---:|
-| Secure ANN, batch 64 | 1.96 MB |
-| Secure ANN, batch 1 | 96.1 MB |
-| Secure SNN, STDP hidden layer only (no readout), batch 1 | 312.5 MB |
+From one full run of the final check on 2026-12-15 (all tables: [docs/reports/final_check.md](docs/reports/final_check.md)).
+Communication is the data sent by all 3 parties together. **Times are from one laptop, not network times.**
 
-On the evidence so far, **the sparse network is not cheaper under MPC; it is 3 to 160 times dearer per image, depending on the ANN
-batch size**. The cost of the SNN does not shrink with sparsity because the secure program must touch every neuron and weight to
-keep the winner secret. Read this with care: the SNN figure does not include its readout, the two models were not tuned for
-cost, and the weight update dominates the ANN (an optimisation was not tried there). A negative result is a valid outcome of this
-thesis, and the comparison table will be produced in Stage 6.
+| System | Test accuracy | Training time | Training data sent | Classifying the 10,000 test images | Data sent per classified image |
+|---|---:|---:|---:|---:|---:|
+| Plaintext ANN | 93.11 ± 0.38 % (5 seeds) | 1.9 s | 0 | < 0.1 s | 0 |
+| Plaintext SNN | 81.36 ± 1.24 % (5 seeds) | 12.0 s | 0 | 1.8 s | 0 |
+| Secure ANN, 1 epoch | 88.80 % (3 runs, 88.72 - 88.87) | 28.9 s | 9.79 GB | | |
+| Secure ANN, 20 epochs | 94.65 % | 9.3 min | 195.8 GB | 16 s | 368 KB |
+| Secure SNN | 81.3 % (two runs: 81.29 and 81.72) | 64 min | 719.3 GB | 39 min | 14.38 MB |
+
+- **For this protocol and model, the secure SNN is not cheaper.** It sends 73x the training data of the 1-epoch ANN and 3.7x
+  that of the 20-epoch ANN, and 39x the data per classified image. It is also less accurate than both.
+- **Sparsity does not help here.** The secure program touches every neuron and weight to keep the winner secret.
+- **Bytes and rounds reproduce exactly; secure accuracies do not**, because MP-SPDZ's default truncation is probabilistic.
+- **The recipes differ.** The secure models use SGD with squared error, the plaintext ones Adam. The secure ANN accuracy is that
+  of the model trained on shares and then opened; the secure SNN model is not opened before its predictions.
+
+To measure all of it again (about 2.5 hours, needs MP-SPDZ built, writes to a sandbox):
+
+```bash
+python experiments/final_check/run.py --smoke   # small sizes first, a few minutes
+python experiments/final_check/run.py
+```
 
 ## Quick start
 
@@ -275,7 +283,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 
 python scripts/download_mnist.py        # one-time dataset download into data/
-python -m unittest discover -s tests -v # 101 tests, about half a minute (the MP-SPDZ ones skip if it is not built)
+python -m unittest discover -s tests -v # unit tests (the MP-SPDZ ones skip if it is not built)
 python src/app_server.py                # dashboard on http://127.0.0.1:8000
 ```
 
@@ -334,10 +342,11 @@ src/        encoding, lif_model, stdp, readout, ann_model, data, config_loader
             app_server.py + web/          local dashboard
 mpc/        ops_demo.mpc, secure_lif.mpc, secure_stdp.mpc, hello_mpc.mpc, secure_stdp_multi.mpc,
             secure_ann.mpc, secure_readout.mpc   MP-SPDZ programs (compiled from here, the submodule stays clean)
-experiments/ plaintext/, secure_ann/, secure_chain/, secure_readout/   reproducible studies; outputs go to results/experiments/
-tests/      unit tests (101 total); the MPC ones need MP-SPDZ built and skip otherwise
+experiments/ plaintext/, secure_ann/, secure_chain/, secure_readout/, end_to_end/, secure_pipeline/, optimisation/
+            reproducible studies; final_check/ re-measures the headline numbers in one command
+tests/      unit tests; the MPC ones need MP-SPDZ built and skip otherwise
 docs/       methodology.md, threat-model.md, supervisor-questions.md, reports/ (one per experiment), PLAN.md, STUDY_GUIDE.md
-thesis/     chapter drafts in Markdown (results chapters are placeholders until the final comparison)
+thesis/     chapter drafts in Markdown; latex/ holds the thesis template
 scripts/    download_mnist.py, snntorch_sanity_check.py, spdz_copy.sh (a private MP-SPDZ copy per parallel job; set MPSPDZ_ROOT)
 MP-SPDZ/    MPC framework (git submodule; used from Stage 2 onwards)
 results/    generated models and metrics (git-ignored)
@@ -352,9 +361,9 @@ The thesis follows six stages. Stage 1 is split into the dashboard's Phases 0-4.
 | 1 | Plaintext validation: dataset, encoding, LIF, STDP, readout, ANN baseline | **Done**: 5 seeds, fixed-point study, STDP sensitivity (defaults kept) |
 | 2 | Secure baseline: small conventional NN under MPC | **Done**: inference and SGD training on shares, validated against plaintext, cost measured |
 | 3 | Microbenchmarks of secure SNN parts: membrane update, threshold, reset, local weight update | Done for one image: every part (current, leak, threshold, winner-take-all, weight update, rescaling) runs on shares and is measured (Phases 6-7) |
-| 4 | End-to-end secure SNN training prototype | **Partial**: STDP trained on a chain of up to 100 images on shares, and the readout trained on shares separately; not yet one pipeline (hidden layer, then readout, then evaluation) |
-| 5 | Profiling, bottleneck analysis, at least one measured optimisation | **Partial**: two optimisations measured in Phase 7 (integer x raw-fixed current, winner-column clamp); the truncation variants are measured but undecided; no systematic pass yet |
-| 6 | Comparison: plaintext ANN / plaintext SNN / secure ANN / secure SNN (accuracy, time, communication, rounds, leakage) | Not started |
+| 4 | End-to-end secure SNN training prototype | **Done**: STDP on 5,000 images, spike counts, readout training and 10,000 test predictions on shares ([report](docs/reports/secure_pipeline.md)) |
+| 5 | Profiling, bottleneck analysis, at least one measured optimisation | **Done**: four exact optimisations of the STDP image with an ablation, 2.41x less data ([tables](docs/reports/final_check.md)); the truncation choice is open |
+| 6 | Comparison: plaintext ANN / plaintext SNN / secure ANN / secure SNN (accuracy, time, communication, rounds, leakage) | **Measured**: accuracy, one-machine time, communication, rounds. Open: network-time model, leakage analysis beyond [the threat model](docs/threat-model.md) |
 
 Optional extensions (only if time allows): Fashion-MNIST, N-MNIST, surrogate-gradient SNN reference,
 a second MPC protocol, hardware energy measurement. Energy is only reported if a real measurement setup exists.
