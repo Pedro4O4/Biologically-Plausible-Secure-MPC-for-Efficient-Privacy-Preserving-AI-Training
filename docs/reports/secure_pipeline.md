@@ -16,6 +16,11 @@ epoch (88.91 %) and 195.8 GB for 20 epochs (94.61 %), both trained on shares. Fo
 less accurate and more expensive to train than the secure ANN: about 73 times the data of the one-epoch ANN (7 points less
 accurate), and about 3.7 times the data of the 20-epoch ANN (13 points less accurate)**.
 
+**Re-run of 2026-12-15** ([final_check.md](final_check.md)): every byte and round count of the pipeline reproduced exactly. The accuracy was
+**81.29 %** (macro-F1 80.89 %; 0 of 10,000 predictions differ from plaintext with the same model), so the two secure runs give 81.29 % and
+81.72 %. The same re-run gave 88.80 % for the 1-epoch ANN (mean of 3 runs, 88.72 to 88.87 %) and 94.65 % for the 20-epoch ANN. The tables
+below describe the first run.
+
 ## 2. Pipeline
 
 | Step | Program | What stays secret | What is opened by the pipeline |
@@ -86,7 +91,7 @@ The STDP cost does not depend on the images: all 10 blocks sent the same 64,588,
 | Inference per image | 0.37 MB (batch 64) | 0.37 MB (batch 64) | 14.4 MB (about 39x) |
 
 The one-epoch column matches the number of passes over the data that STDP makes; the 20-epoch column is the accuracy the ANN
-actually reaches. Quote both. The ANN numbers are in `docs/reports/secure_ann.md`; each is one run.
+actually reaches. Quote both. The ANN numbers are in `docs/reports/secure_ann.md`; the accuracies in this table are from the first runs (see the re-run note in section 1).
 
 Read with these limits: the two use different learning rules and recipes (ANN: SGD with squared error); rounds are not compared
 because the preprocessing batch inflates them; the SNN inference is not batched (see 8).
@@ -99,7 +104,7 @@ machine. With the batches computed (`b*B + k`) the same program compiles in 1.7 
 
 ## 8. Not done, and open
 
-* **One seed only** for the secure run.
+* **One seed only**, run twice (81.72 % and 81.29 %); no spread over seeds.
 * **Hypothesis, not tested:** the test and feature images are independent, so running many of them in parallel should share rounds
   (same bytes, far fewer rounds). The STDP chain cannot be parallelised this way, because every image depends on the model left by the
   previous one.

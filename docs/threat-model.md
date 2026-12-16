@@ -85,7 +85,7 @@ Compile-time arguments (`beta`, thresholds, `lr`, `decay`, `x_target`, `w_max`, 
 
 | Value | Status | Notes |
 |---|---|---|
-| hidden spike counts (integers 0..T, the readout's features) | private (P0 gives them) | in the experiments they are read from a cache computed in plaintext; connecting them to the secure hidden layer is not done [R: report, open problems] |
+| hidden spike counts (integers 0..T, the readout's features) | private (P0 gives them) | in the standalone readout experiments they are read from a cache computed in plaintext; in the end-to-end pipeline they are computed on shares by the secure hidden layer [R: `docs/reports/secure_pipeline.md`] |
 | labels (one-hot bits) | private (P0 gives them) | [H] who owns the labels in a deployment is undecided |
 | readout weights (100 x 11 with the bias column), scores, the error matrix, gradients | private | the error function is squared error in the chosen variant; softmax, a polynomial softmax, a clipped line and a perceptron rule were also built and measured |
 | shapes, batch size, number of steps, learning rate, the error function, the truncation flags (`rn`, `tp`, `fold`) | **public** | compile-time arguments |

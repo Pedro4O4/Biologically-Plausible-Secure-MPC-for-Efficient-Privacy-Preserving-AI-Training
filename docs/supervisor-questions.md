@@ -58,8 +58,8 @@ Option: open a constant instead. Cost: tiny code change, same bytes. **Recommend
 | Option | Effect | Cost |
 |---|---|---|
 | Open it to the model owner (or to all) and evaluate accuracy in plaintext | The model becomes a released output; simplest, what a training service would do | none beyond the opening |
-| Keep it secret-shared and evaluate **securely** | Strongest | Hidden-layer forward pass alone is 11.3 MB per image: **about 113 GB for the 10,000 test images**, plus a readout not yet measured |
-| Evaluate securely on a small test subset only | Compromise | e.g. 100 images about 1.1 GB for the hidden layer |
+| Keep it secret-shared and evaluate **securely** | Strongest | **Measured: 143.8 GB for the 10,000 test images** (14.38 MB per image: spike counts, readout and argmax; `docs/reports/secure_pipeline.md`) |
+| Evaluate securely on a small test subset only | Compromise | e.g. 100 images about 1.4 GB |
 
 **Recommendation:** open the model to the model owner for the accuracy evaluation, state it as a release, and measure the secure inference cost on a small subset.
 **Needs from you:** which of these is acceptable for the "accuracy of the securely trained model".

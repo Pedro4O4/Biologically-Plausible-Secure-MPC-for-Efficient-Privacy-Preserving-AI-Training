@@ -13,6 +13,11 @@ secret shares in MP-SPDZ, in the same setting as the secure SNN of Phases 6-7: 3
 fixed point with 16 fractional bits, MP-SPDZ's default probabilistic truncation. It does **inference** and **SGD training steps**
 on shares; the weights stay secret-shared between steps.
 
+**Re-run of 2026-12-15** ([final_check.md](final_check.md)): one epoch with the `epochs` task gave 9,792,634,200 bytes, 73,855 rounds and
+88.80 % (mean of 3 runs, 88.72 to 88.87 %); 20 epochs gave the same bytes and rounds as below and 94.65 %; classifying the 10,000 test images
+on shares with that model gave 94.65 % at 368 KB per image. Accuracies move slightly between runs (probabilistic truncation). The one-epoch
+numbers in the table below are from the earlier single run of the `train` task.
+
 | What | Measured result | File |
 |---|---|---|
 | Secure step equals plaintext | one batch of 64 images, 2 SGD steps on shares: logits within 8 LSB (0.00012) of float64, weights within 28 LSB (0.00042) at the worst cell, all 128 predicted classes equal. The largest weight errors come from ReLU sign flips (shown in the emulation of the same step, section 5.3) | `full_784-100-10_b64.json` |
@@ -279,7 +284,7 @@ network metadata. The probabilistic truncation leak (L7) applies to every number
 1. **The weight update dominates**: 74 % of a step is the truncation of 79,510 gradients. Ideas for Stage 5, **none measured here**:
    a smaller truncation width than 47 bits, deferring or merging truncations, a protocol with cheaper truncation. Switching on
    `program.use_trunc_pr` is not a fix for the leak (docs/threat-model.md, note on L7).
-2. **The 20-epoch secure training is one run** (one seed, batch order of seed 0): 94.61 % on shares against 94.63 % for the emulation and
+2. **The 20-epoch secure training is one seed** (batch order of seed 0; run twice, 94.61 % and 94.65 %). First run: 94.61 % on shares against 94.63 % for the emulation and
    float64 on the same batches. It needs the `epochs` task, which shares each image once (`train` shares a copy per epoch and runs
    out of memory):
    `python src/mpc_ann.py epochs --hidden 100 --batch 64 --lr 0.25 --epochs 20 --out results/experiments/secure_ann/train_20epoch_784-100-10_b64.json`

@@ -121,9 +121,10 @@ def restore_state(src):
 
 # ---------------------------------------------------------------- running MP-SPDZ with a memory monitor
 def mem_available_mb():
-    for line in open("/proc/meminfo"):
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) / 1024.0
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1024.0
     return float("inf")
 
 
@@ -151,15 +152,17 @@ class _Monitor(threading.Thread):
             if not pid.isdigit():
                 continue
             try:
-                stat = open(f"/proc/{pid}/stat").read()
+                with open(f"/proc/{pid}/stat") as f:
+                    stat = f.read()
                 comm = stat[stat.index("(") + 1:stat.rindex(")")]
                 rest = stat[stat.rindex(")") + 2:].split()
                 if int(rest[2]) != self.pgid or not comm.startswith(PARTY_BIN):
                     continue
                 kv = {}
-                for line in open(f"/proc/{pid}/status"):
-                    if line.startswith(("VmHWM:", "VmRSS:")):
-                        kv[line.split(":")[0]] = int(line.split()[1])
+                with open(f"/proc/{pid}/status") as f:
+                    for line in f:
+                        if line.startswith(("VmHWM:", "VmRSS:")):
+                            kv[line.split(":")[0]] = int(line.split()[1])
                 self.hwm[pid] = max(self.hwm.get(pid, 0), kv.get("VmHWM", 0))
                 total += kv.get("VmRSS", 0)
             except (OSError, ValueError, IndexError):

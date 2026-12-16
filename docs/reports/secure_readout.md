@@ -254,7 +254,7 @@ export MPSPDZ_ROOT=/tmp/spdz-readout
 - Test suite: `.venv/bin/python -m unittest discover -s tests` with `MPSPDZ_ROOT=/tmp/spdz-readout`: see the maintainer note at the end of the
   final message for the last run. My 15 tests passed in every run I made; one earlier run showed a failure in **another worker's** test
   (`test_mpc_train...grows_linearly`, bytes ratio 3.135 instead of 3.0 +- 0.05), which I did not investigate.
-- Not done: integration with the secure hidden layer (the readout takes integer counts as `sint`; the chain program of C1 would have to
+- *(Update: the integration and secure inference were done later, see [secure_pipeline.md](secure_pipeline.md).)* Not done at the time of this report: integration with the secure hidden layer (the readout takes integer counts as `sint`; the chain program of C1 would have to
   hand them over, and the labels would have to be shared); inference as a separate secure step (only `predict` cost is measured); secure Adam;
   preprocessing/online split other than the `-b` comparison; accuracy at other batch sizes; other feature sets; correctness of `tp` and `fold` at 100 x 10.
 

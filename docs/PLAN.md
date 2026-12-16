@@ -4,22 +4,19 @@ Thesis: *Biologically Plausible Secure MPC for Efficient Privacy-Preserving AI T
 Working assumption (a candidate, not a final claim): MP-SPDZ, 3 parties, honest majority, semi-honest
 (`replicated-ring-party.x`), 64-bit ring, fixed point with 16 fractional bits.
 
-## 1. Where we are (measured facts only; updated 2026-11-30 after Wave 1)
+## 1. Where we are (updated 2026-12-16)
 
 | Stage | Status |
 |---|---|
-| 1. Plaintext validation | **done**: 5 seeds (ANN 93.11 +- 0.38, SNN 81.36 +- 1.24, control 54.81 +- 1.00), 16-bit fixed point costs no accuracy, STDP defaults kept (`docs/reports/plaintext.md`) |
-| 2. Secure baseline (small conventional NN) | **done**: 125.7 MB per step (batch 64), 9.79 GB per epoch measured, 94.88 % after 20 epochs (emulated) (`docs/reports/secure_ann.md`) |
-| 3. Secure SNN microbenchmarks | done (Phases 6-7) |
-| 4. End-to-end prototype | **partial**: STDP chain of N = 1..100 images on shares, 0 winner mismatches, 312 MB per image (`docs/reports/secure_chain.md`); readout trained on shares separately, squared error chosen, 159 MB per epoch (`docs/reports/secure_readout.md`); not yet one pipeline |
-| 5. Profiling and optimisation | two optimisations measured (Phase 7); the truncation variants measured but undecided; nothing systematic |
-| 6. Evaluation of 4 models | not started (all four models now exist) |
-| Written thesis | skeleton + chapters 1-4 drafted (`thesis/`); results chapters are placeholders |
+| 1. Plaintext validation | **done** (`docs/reports/plaintext.md`) |
+| 2. Secure baseline (small conventional NN) | **done**: training and inference on shares (`docs/reports/secure_ann.md`) |
+| 3. Secure SNN microbenchmarks | **done** (Phases 6-7) |
+| 4. End-to-end prototype | **done**: STDP, spike counts, readout and test predictions on shares (`docs/reports/secure_pipeline.md`) |
+| 5. Profiling and optimisation | **done**: exact optimisations with an ablation (`docs/reports/optimisation.md`); the truncation choice is open |
+| 6. Evaluation of 4 models | **measured** (`docs/reports/final_check.md`); open: network-time model, leakage analysis |
+| Written thesis | in progress (LaTeX template in `thesis/latex/`) |
 
-Biggest numbers today: one secure STDP image = 312.5 MB (all parties), one epoch of 5,000 images about 1.56 TB (estimate); the secure
-ANN epoch is 9.79 GB (measured, 4,992 images). Cost does not depend on the input. MP-SPDZ's printed **rounds** are inflated by its
-preprocessing batches (secure ANN step: 948 default vs 28 with `-b 1000000`): the Phase 6-7 rounds must be re-measured with the large
-batch before any rounds comparison.
+The sections below are the plan as written on 2026-11-30, kept for reference.
 
 ## 2. Rules for every parallel worker
 
