@@ -226,8 +226,8 @@ The loss is squared error on the linear outputs, because the real softmax costs 
 |---|---|
 | Secure vs plaintext after 2 SGD steps | logits within 8 fixed-point steps; all 128 predicted classes equal |
 | One training step | 125.7 MB (74 % is the truncation of the weight update) |
-| One epoch on shares (78 steps, 4,992 images) | 9.79 GB, test accuracy 88.91 % (emulation 88.87 %) |
-| 20 epochs on shares (1,560 steps, one run) | 195.8 GB, test accuracy 94.61 % (emulation 94.63 %) |
+| One epoch on shares (78 steps, 4,992 images) | 9.79 GB, test accuracy 88.80 % (3 runs: 88.72 to 88.87 %; the random truncation changes it slightly) |
+| 20 epochs on shares (1,560 steps, one run) | 195.8 GB, test accuracy 94.65 % (emulation 94.63 %); classifying the 10,000 test images on shares: 368 KB per image |
 | 20 epochs (plaintext emulation of the secure program, 3 seeds) | 94.88 ± 0.22 % (the repository's Adam recipe: 92.98 %) |
 | Inference | about 368 KB per image |
 
